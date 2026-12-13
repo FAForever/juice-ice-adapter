@@ -130,3 +130,51 @@ import json, pandas as pd
 rows = [json.loads(line) for line in open("tests/e2e/results/RealGameJarVsJuice.jsonl")]
 df = pd.DataFrame(rows)
 ```
+
+## 8. Linux sanitizers, `NetworkLab`, and pre-commit hook
+
+Run Linux release, ASan/LSan/UBSan, and TSan presets on any Linux host or container (`setarch x86_64 -R` disables high ASLR entropy that triggers TSan `unexpected memory mapping` on newer kernels):
+
+```bash
+cmake --preset linux-asan && cmake --build --preset linux-asan
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  ctest --test-dir build/linux-asan --output-on-failure
+
+cmake --preset linux-tsan && cmake --build --preset linux-tsan
+TSAN_OPTIONS="halt_on_error=1:suppressions=$PWD/.github/tsan.supp" \
+  setarch x86_64 -R ctest --test-dir build/linux-tsan --output-on-failure
+```
+
+To run `FAForever/java-ice-adapter`'s Docker `NetworkLab` suites against a Linux `juice-ice-adapter` binary:
+
+```bash
+# Standard NetworkLab suites (pass NETLAB_TASK=largeLobbyIntegrationTest or -PnetlabSlow for slow suites)
+docker run --rm --privileged --pids-limit=-1 \
+  -e NETLAB_TASK=netlabIntegrationTest \
+  -e ICE_IT_ADAPTER_BINARY=/opt/juice-ice-adapter \
+  -v "<path-to-java-ice-adapter>:/src:ro" \
+  -v "<path-to-linux-juice-ice-adapter>:/opt/juice-ice-adapter:ro" \
+  -v "<path-to-output-dir>:/out" \
+  faf-ice-adapter-netlab:latest \
+  bash -c 'cp /src/src/integrationTest/netlab/entrypoint.sh /tmp/entrypoint.sh && exec bash /tmp/entrypoint.sh "$@"' \
+  entrypoint --rerun --continue
+
+# coturn-backed TURN suites require host networking and Docker socket access
+docker run --rm --privileged --network=host --pids-limit=-1 \
+  -e NETLAB_TASK=turnIntegrationTest \
+  -e ICE_IT_REQUIRE_TURN=1 \
+  -e ICE_IT_ADAPTER_BINARY=/opt/juice-ice-adapter \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v "<path-to-java-ice-adapter>:/src:ro" \
+  -v "<path-to-linux-juice-ice-adapter>:/opt/juice-ice-adapter:ro" \
+  -v "<path-to-output-dir>:/out" \
+  faf-ice-adapter-netlab:latest \
+  bash -c 'cp /src/src/integrationTest/netlab/entrypoint.sh /tmp/entrypoint.sh && exec bash /tmp/entrypoint.sh "$@"' \
+  entrypoint --rerun --continue
+```
+
+Enable the repository's lightweight pre-commit hook (runs `scripts/check-docs.py` to validate doc links, reference coverage, patch syntax, and local paths):
+
+```bash
+git config core.hooksPath .githooks
+```

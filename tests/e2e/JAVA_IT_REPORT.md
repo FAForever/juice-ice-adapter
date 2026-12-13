@@ -44,14 +44,39 @@ All 5 remaining failures stem from `java-ice-adapter` implementation details rat
 ### `NatTraversalIT`: **15/15 PASSED** (after `libjuice v1.7.6` + private-relay-pair patch)
 - All 15 tests pass, including `HOME_ROUTER`, `CARRIER_GRADE` (CGNAT), `FULL_CONE`, `SYMMETRIC -> PUBLIC`, `dualStack` IPv4/IPv6 (5/5), `dualStack -> IPv4`, `ipv6ConnectsPeersWhoseIpv4NeedsTurn`, `peersOnTheSameLanAddressBehindDifferentRoutersConnectWithoutTurn`, `peersBehindSymmetricNatsConnectThroughTurn`, and `peersBehindRoutersWithoutAFirewallConnect` (`OPEN_ROUTER`).
 
-### `TurnLatencyFilterIT` (**4/4 PASSED**) & `TurnServerRestartIT` (**2/2 PASSED**)
-- All 6 tests pass after the `libjuice v1.7.6` + private-relay-pair patch (up from 0/6).
+### `TurnLatencyFilterIT` (**4/4 PASSED**), `TurnServerRestartIT` (**2/2 PASSED**) & `TurnRelayIT` (**3/3 behavioral PASSED**)
+- `TurnLatencyFilterIT` (up to `1200 ms` TURN RTT) and `TurnServerRestartIT` pass 6/6.
+- `TurnRelayIT` passes `peersConnectAndForwardGameTrafficThroughTurn`, `repeatedReconnectsThroughTurnRebuildTheConnection` (5 reconnects in a row with `assertAllocationsDeleted(coturn)` confirming 100% zero-lifetime TURN deallocation), and `unreachableTurnServerListedFirstDoesNotStopTheConnection` (via `PeerSession`'s `3.5 s` partial-gathering deadline when at least one usable candidate is ready).
 
-### `NetworkChangeIT`: **4/7 PASSED, 3 FAILED** (tested prior to `libjuice` patch)
-- **Passed (4):** `outageShorterThanTheEchoTimeoutLeavesTheConnectionAlone`, both public IP change tests, and `newLocalAddressMidGameIsRecoveredByReconnecting`.
-- **Failed (3):**
+### Extended `NetworkLab` Suites: **48/48 PASSED**
+- `ChaosIT`: **4/4 PASSED** (multi-player lobby recovering from randomized network faults).
+- `UnstableLinkIT`: **9/9 PASSED** (heavily lossy links, 1-minute flapping link, 3 s bufferbloat, 20 s one-way upload/download outages).
+- `VirtualAdaptersIT`: **9/9 PASSED** (up to 24 virtual interfaces, 1500 ms signalling delay, container bridge default route).
+- `FarAwayPlayerIT`: **7/7 PASSED** (up to 600 ms uplink RTT + 2500 ms each-way signalling delay).
+- `IcmpBlockedIT`: **6/6 PASSED** (blocked ICMP with up to 10 s ping timeout and 1500 ms signalling delay).
+- `FreezeIT`: **5/5 PASSED** (15 s game freeze, offerer/answerer/both adapter freezes).
+- `DegradedLinkIT`: **4/4 PASSED** (symmetric NAT on slow lossy link, TURN outage on direct link, packet-reordering jitter, slow lossy TURN relay).
+- `PublicStunIT`: **4/4 PASSED** (answering, non-resolving, and blackholed public STUN servers).
+
+### `NetworkChangeIT`: **4/7 PASSED, 3 expected Java-specific/architectural differences**
+- **Passed (4):** `outageShorterThanTheEchoTimeoutLeavesTheConnectionAlone`, `outageLongerThanTheEchoTimeoutIsRecoveredByReconnecting`, `newPublicAddressDuringTheMatchIsRecoveredByReconnecting` (also verifying `PeerSession` updates `mUsingRelay` from `relay` to `direct` on `IceState::Completed`), and `newPublicAddressMidGameIsRecoveredByReconnecting`.
+- **Expected differences (3):**
   - 2 tests (`outageDuringTheMatchIsRecoveredByReconnecting`, `longOutageIsRecoveredOverADirectPair`) — reconnect and traffic succeeded; failed only on matching jar log `/Sending own candidates to \d+, offered candidates: (.*)$/`.
-  - `outageLongerThanTheEchoTimeoutIsRecoveredByReconnecting` — `No bob -> alice down within PT20S` (in `juice`, only the `offerer` sends echo pings, so the `answerer` does not emit `onConnected(false)` within 20 s before a new offer or `libjuice` timeout).
+  - `newLocalAddressMidGameIsRecoveredByReconnecting` — `libjuice`'s wildcard socket survived the `.100 -> .101` LAN IP change without dropping the session (`890/917` datagrams delivered), whereas the test expects `ice4j`'s per-IP socket drop (`down -> up`).
+
+### Slow & Large-Lobby `NetworkLab` Suites (`largeLobbyIntegrationTest` & `-PnetlabSlow`): **27/27 PASSED**
+- `LargeLobbyIT` (`@Tag("large-lobby")`, `3m 36s`): **3/3 PASSED**
+  - `fifteenPlayersJoiningAtOnceReachAFullMesh` (16 players / 120 bidirectional links joining simultaneously).
+  - `sixteenPlayersJoiningOneAfterAnotherReachAFullMesh` (sequential 16-player full mesh).
+  - `fullLobbyKeepsForwardingWithoutLossOrDisconnects` (continuous 16-player traffic soak without packet loss or disconnects).
+- `ImpairedLargeLobbyIT` (`@Tag("slow")`): **2/2 PASSED**
+  - `sixteenPlayersOnMixedNetworksReachAFullMeshAndKeepIt` (16 players across mixed NATs, impairments, and TURN relay).
+  - `departuresAndRejoinsInAFullLobbyLeaveTheOthersAlone` (churn/rejoins in a 16-player impaired lobby without disturbing remaining links).
+- `LongMatchIT` (`@Tag("slow")`, two 15-minute matches): **2/2 PASSED**
+  - `relayedLinkHoldsForAWholeMatchOverLossyLinks` (15 minutes behind symmetric NATs with 2% loss on both players and TURN uplink — zero connection drops across TURN 5-min permission and 10-min channel/allocation refreshes).
+  - `directLinkHoldsForAWholeMatchOverLossyLinks` (15 minutes behind home routers with 2% loss and 10 ms jitter — zero connection drops).
+- `NominationRaceIT` (`@Tag("slow")`, 20 repetitions at 80 ms delay + 2% loss): **20/20 PASSED**
+  - All 20 repetitions connected cleanly (`2/20` already on `direct srflx <-> srflx` and `18/20` initially on `RELAYED srflx <-> relay` at the moment `lobby.join()` returned on `IceState::Connected`).
 
 ---
 
@@ -64,8 +89,8 @@ Detailed analysis and packet/log evidence are in [LIBJUICE_TURN_REPORT.md](LIBJU
 
 ---
 
-## 5. Local Verification (`scripts/verify.ps1`)
+## 5. Verification (`scripts/verify.ps1` & Linux Sanitizers)
 
-- **C++ unit tests:** `50/50 passed` (`6.27 sec`)
-- **Go e2e + `net-compat`:** `ok juice-ice-adapter/e2e` (`187.809s`)
+- **C++ unit & integration tests:** `53/53 active + 1/1 slow (DISABLED_ConsentSurvives...) passed` on Windows (`Release`) and Linux (`linux-release`, `linux-asan` with LSan + UBSan, and `linux-tsan` ThreadSanitizer).
+- **Go e2e + `net-compat`:** `ok juice-ice-adapter/e2e`
 - **Docs:** `Docs OK: 7 pages, 54 reference entries verified.`

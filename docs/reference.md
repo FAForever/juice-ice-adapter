@@ -441,6 +441,7 @@ namespace native_ice::bridge {
     SocketHandle UdpSocket() const;
     bool IsConnected() const;
     netlink::IceState State() const;
+    netlink::SelectedCandidatePair SelectedCandidates() const;
     std::int64_t RemoteId() const;
     const std::string& RemoteLogin() const;
     bool IsOfferer() const;
@@ -449,7 +450,7 @@ namespace native_ice::bridge {
 }
 ```
 
-Pairs a local UDP loopback socket (`LocalUdpPort()`) with an [`IceAgent`](#iceagent) for one remote peer. See [Peer Session](learn.md#peer-session).
+Pairs a local UDP loopback socket (`LocalUdpPort()`) with an [`IceAgent`](#iceagent) for one remote peer. Emits local candidates as soon as gathering finishes—or after `3.5 s` once at least one usable candidate is ready so an unreachable STUN/TURN server cannot stall handshakes—and re-checks [`IceAgent::IsUsingRelay`](#iceagent) on `IceState::Completed` so [`--duplicate-ms`](#--duplicate-ms) activates when a link upgrades from TURN `relay` to direct P2P. See [Peer Session](learn.md#peer-session).
 
 ### EncodeEchoPacket
 
@@ -494,10 +495,13 @@ Lifecycle states reported by [`IceAgent`](#iceagent). See [Peer Session](learn.m
 namespace native_ice::netlink {
   const char* IceStateName(IceState state);
   void SetIceLogCallback(std::function<void(const std::string&)> cb);
+  using DnsResolverFn = std::function<std::string(const std::string& host)>;
+  void SetDnsResolverForTesting(DnsResolverFn resolver);
+  void ClearDnsCacheForTesting();
 }
 ```
 
-Maps [`IceState`](#icestate) values to title-case strings (`"New"`, `"Checking"`, `"Connected"`, `"Completed"`, `"Failed"`, `"Disconnected"`), and registers an optional `libjuice` log callback (`JUICE_LOG_LEVEL_WARN`). See [Peer Session](learn.md#peer-session).
+Maps [`IceState`](#icestate) values to title-case strings (`"New"`, `"Checking"`, `"Connected"`, `"Completed"`, `"Failed"`, `"Disconnected"`), registers an optional `libjuice` log callback (`JUICE_LOG_LEVEL_WARN`), and exposes test hooks (`SetDnsResolverForTesting`, `ClearDnsCacheForTesting`) for overriding or resetting the internal DNS cache in unit tests. See [Peer Session](learn.md#peer-session).
 
 ### IceServerConfig
 
@@ -519,10 +523,11 @@ namespace native_ice::netlink {
   };
 
   SelectedIceEndpoints SelectIceEndpoints(const std::vector<IceServerConfig>& servers, bool forceRelay);
+  void PrefetchIceServers(const std::vector<IceServerConfig>& servers);
 }
 ```
 
-STUN/TURN server configuration passed to [`IceAgent::Start`](#iceagent). `SelectIceEndpoints()` omits STUN when `forceRelay` is `true` and TURN servers are present, and falls back to the first TURN server as STUN when `forceRelay` is `false` and no explicit STUN is given. See [Signalling](learn.md#signalling).
+STUN/TURN server configuration passed to [`IceAgent::Start`](#iceagent). `SelectIceEndpoints()` omits STUN when `forceRelay` is `true` and TURN servers are present, and falls back to the first TURN server as STUN when `forceRelay` is `false` and no explicit STUN is given. `PrefetchIceServers()` warms the non-blocking 300 s (`stale-if-error`) DNS cache in the background (invoked automatically on [`setIceServers`](#seticeservers)) so peer startup never blocks on `getaddrinfo`. See [Signalling](learn.md#signalling).
 
 ### IceAgentCallbacks
 
@@ -550,6 +555,7 @@ namespace native_ice::netlink {
     bool SetRemoteDescription(const std::string& sdp);
     void SetRemoteGatheringDone();
     std::string LocalDescription() const;
+    SelectedCandidatePair SelectedCandidates() const;
     bool IsUsingRelay() const;
     bool Send(const std::uint8_t* data, std::size_t size);
     void Close();
@@ -557,7 +563,7 @@ namespace native_ice::netlink {
 }
 ```
 
-RAII wrapper around `libjuice`'s `juice_agent_t`. `Start()` returns `false` and destroys the agent if gathering fails. See [Peer Session](learn.md#peer-session).
+RAII wrapper around `libjuice`'s `juice_agent_t`. `Start()` resolves STUN/TURN hostnames through the non-blocking DNS cache, enables peer-request consent renewal (`consent_from_requests`) to survive asymmetric packet loss, and returns `false` (destroying the agent) if gathering fails. `Close()` (and `~IceAgent()`) sends a zero-lifetime TURN `Refresh` to release active TURN allocations before tearing down the socket. See [Peer Session](learn.md#peer-session).
 
 ### Candidate
 

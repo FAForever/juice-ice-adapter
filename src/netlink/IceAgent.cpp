@@ -1,11 +1,21 @@
 #include "netlink/IceAgent.h"
+#include "bridge/Socket.h"
 
 #include <juice/juice.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+
+#ifndef _WIN32
+#include <netdb.h>
+#endif
 
 namespace native_ice::netlink
 {
@@ -48,6 +58,130 @@ namespace native_ice::netlink
     std::mutex gLogMutex;
     std::function<void(const std::string&)> gLogCallback;
     juice_log_level_t gConfiguredLogLevel = JUICE_LOG_LEVEL_WARN;
+
+    struct DnsCacheEntry
+    {
+      std::string ip;
+      std::chrono::steady_clock::time_point expiresAt;
+    };
+
+    constexpr auto kDnsCacheTtl = std::chrono::seconds(300);
+
+    struct DnsState
+    {
+      std::mutex mutex;
+      std::condition_variable cv;
+      std::unordered_map<std::string, DnsCacheEntry> cache;
+      std::unordered_set<std::string> inFlight;
+      DnsResolverFn resolverOverride;
+    };
+
+    // Immortal heap allocation so an in-flight detached getaddrinfo() never touches destroyed statics at exit.
+    DnsState& GetDnsState()
+    {
+      static auto* s = new DnsState();
+      return *s;
+    }
+
+    bool IsIpLiteral(const std::string& host)
+    {
+      in_addr addr4{};
+      if (inet_pton(AF_INET, host.c_str(), &addr4) == 1) {
+        return true;
+      }
+      in6_addr addr6{};
+      return inet_pton(AF_INET6, host.c_str(), &addr6) == 1;
+    }
+
+    std::string DefaultResolveHost(const std::string& host)
+    {
+      addrinfo hints{};
+      hints.ai_family = AF_UNSPEC;
+      hints.ai_socktype = SOCK_DGRAM;
+
+      addrinfo* result = nullptr;
+      int rc = getaddrinfo(host.c_str(), nullptr, &hints, &result);
+#ifdef _WIN32
+      bool wsaInitialized = false;
+      if (rc == WSANOTINITIALISED) {
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+          wsaInitialized = true;
+          rc = getaddrinfo(host.c_str(), nullptr, &hints, &result);
+        }
+      }
+#endif
+      std::string resolved;
+      if (rc == 0 && result != nullptr) {
+        char buf[INET6_ADDRSTRLEN]{};
+        // Prefer IPv4, matching libjuice's agent_resolve_servers preference.
+        for (const addrinfo* p = result; p != nullptr; p = p->ai_next) {
+          if (p->ai_family == AF_INET) {
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(p->ai_addr);
+            if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)) != nullptr) {
+              resolved = buf;
+              break;
+            }
+          } else if (p->ai_family == AF_INET6 && resolved.empty()) {
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(p->ai_addr);
+            if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf)) != nullptr) {
+              resolved = buf;
+            }
+          }
+        }
+        freeaddrinfo(result);
+      }
+#ifdef _WIN32
+      if (wsaInitialized) {
+        WSACleanup();
+      }
+#endif
+      return resolved;
+    }
+
+    std::string ResolveHostCached(const std::string& host)
+    {
+      if (host.empty() || IsIpLiteral(host)) {
+        return host;
+      }
+
+      auto& dns = GetDnsState();
+      const auto now = std::chrono::steady_clock::now();
+      DnsResolverFn resolver;
+      std::string staleIp;
+      bool shouldSpawn = false;
+      {
+        std::lock_guard lock(dns.mutex);
+        if (const auto it = dns.cache.find(host); it != dns.cache.end()) {
+          if (now < it->second.expiresAt) {
+            return it->second.ip;
+          }
+          staleIp = it->second.ip;
+        }
+        if (dns.inFlight.insert(host).second) {
+          shouldSpawn = true;
+          resolver = dns.resolverOverride;
+        }
+      }
+
+      if (shouldSpawn) {
+        // Warm/refresh the cache asynchronously so IceAgent::Start() never blocks Bridge::Run().
+        std::thread([host, resolver = std::move(resolver)]() {
+          auto& state = GetDnsState();
+          const std::string resolved = resolver ? resolver(host) : DefaultResolveHost(host);
+          {
+            std::lock_guard lock(state.mutex);
+            if (!resolved.empty()) {
+              state.cache[host] = DnsCacheEntry{resolved, std::chrono::steady_clock::now() + kDnsCacheTtl};
+            }
+            state.inFlight.erase(host);
+          }
+          state.cv.notify_all();
+        }).detach();
+      }
+
+      return staleIp.empty() ? host : staleIp;
+    }
 
     int LogVerbosityRank(juice_log_level_t level)
     {
@@ -111,6 +245,34 @@ namespace native_ice::netlink
       }
     }
   } // namespace
+
+  void SetDnsResolverForTesting(DnsResolverFn resolver)
+  {
+    auto& dns = GetDnsState();
+    std::unique_lock lock(dns.mutex);
+    dns.cv.wait(lock, [&dns] { return dns.inFlight.empty(); });
+    dns.resolverOverride = std::move(resolver);
+  }
+
+  void ClearDnsCacheForTesting()
+  {
+    auto& dns = GetDnsState();
+    std::unique_lock lock(dns.mutex);
+    dns.cv.wait(lock, [&dns] { return dns.inFlight.empty(); });
+    dns.cache.clear();
+  }
+
+  void PrefetchIceServers(const std::vector<IceServerConfig>& servers)
+  {
+    for (const auto& s : servers) {
+      if (!s.stunHost.empty()) {
+        (void)ResolveHostCached(s.stunHost);
+      }
+      if (!s.turnHost.empty()) {
+        (void)ResolveHostCached(s.turnHost);
+      }
+    }
+  }
 
   void SetIceLogCallback(std::function<void(const std::string&)> cb)
   {
@@ -197,21 +359,26 @@ namespace native_ice::netlink
 
     juice_config_t config{};
     config.concurrency_mode = JUICE_CONCURRENCY_MODE_THREAD;
+    config.consent_from_requests = true;
 
     const SelectedIceEndpoints selected = SelectIceEndpoints(servers, forceRelay);
+    const std::string resolvedStunHost = ResolveHostCached(selected.stunHost);
+    std::vector<std::string> resolvedTurnHosts;
+    resolvedTurnHosts.reserve(selected.turnServers.size());
     std::vector<juice_turn_server_t> turnServers;
     turnServers.reserve(selected.turnServers.size());
     for (const auto& s : selected.turnServers) {
+      resolvedTurnHosts.push_back(ResolveHostCached(s.turnHost));
       juice_turn_server_t ts{};
-      ts.host = s.turnHost.c_str();
+      ts.host = resolvedTurnHosts.back().c_str();
       ts.port = s.turnPort;
       ts.username = s.turnUsername.c_str();
       ts.password = s.turnPassword.c_str();
       turnServers.push_back(ts);
     }
 
-    if (!selected.stunHost.empty()) {
-      config.stun_server_host = selected.stunHost.c_str();
+    if (!resolvedStunHost.empty()) {
+      config.stun_server_host = resolvedStunHost.c_str();
       config.stun_server_port = selected.stunPort;
     }
     if (!turnServers.empty()) {

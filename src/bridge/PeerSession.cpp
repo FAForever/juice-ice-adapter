@@ -45,6 +45,14 @@ namespace native_ice::bridge
     , mDuplicateMs(duplicateMs > 500 ? 500 : duplicateMs)
   {
     mRecvBuf[0] = static_cast<std::uint8_t>('d');
+    for (auto& slot : mPendingOutbound) {
+      slot.pkt.reserve(1500);
+    }
+    if (mDuplicateMs > 0) {
+      for (auto& slot : mPendingDuplicates) {
+        slot.pkt.reserve(1500);
+      }
+    }
     std::uint16_t ephemeralPort = 0;
     mUdp = BindUdpLoopback(mGameAddress, ephemeralPort);
     mLocalUdpPort = ephemeralPort;
@@ -108,8 +116,11 @@ namespace native_ice::bridge
       std::lock_guard lock(mEventMutex);
       mPendingStates.clear();
       mPendingGatheringDone = false;
+      mHasPendingEchoReply = false;
     }
     mHasLocalOffer = false;
+    mGatheringTimedOut = false;
+    mGatheringStartedAt = std::chrono::steady_clock::now();
     mSawEchoReply.store(false);
 
     netlink::IceAgentCallbacks cb;
@@ -226,8 +237,13 @@ namespace native_ice::bridge
     }
     if (IsEchoPacket(data, size)) {
       if (!mOfferer) {
-        if (const auto agent = GetAgent()) {
-          agent->Send(data, size);
+        {
+          std::lock_guard lock(mEventMutex);
+          std::memcpy(mPendingEchoReply.data(), data, mPendingEchoReply.size());
+          mHasPendingEchoReply = true;
+        }
+        if (mCallbacks.onWakeup) {
+          mCallbacks.onWakeup();
         }
       } else {
         mSawEchoReply.store(true);
@@ -256,6 +272,7 @@ namespace native_ice::bridge
       return;
     }
     const auto agent = GetAgent();
+    const auto now = std::chrono::steady_clock::now();
     while (true) {
       sockaddr_in from{};
       socklen_t fromLen = sizeof(from);
@@ -280,7 +297,6 @@ namespace native_ice::bridge
       }
       if (n > 0) {
         const std::size_t pktSize = static_cast<std::size_t>(n) + 1;
-        const auto now = std::chrono::steady_clock::now();
         if (mConnected && agent && mOutboundCount > 0) {
           FlushPendingOutbound(now);
         }
@@ -307,11 +323,24 @@ namespace native_ice::bridge
   {
     std::vector<netlink::IceState> states;
     bool gatheringDone = false;
+    bool sendEchoReply = false;
+    std::array<std::uint8_t, 9> echoReply{};
     {
       std::lock_guard lock(mEventMutex);
       states.swap(mPendingStates);
       gatheringDone = mPendingGatheringDone;
       mPendingGatheringDone = false;
+      if (mHasPendingEchoReply) {
+        echoReply = mPendingEchoReply;
+        mHasPendingEchoReply = false;
+        sendEchoReply = true;
+      }
+    }
+
+    if (sendEchoReply) {
+      if (const auto agent = GetAgent()) {
+        agent->Send(echoReply.data(), echoReply.size());
+      }
     }
 
     for (const auto state : states) {
@@ -336,6 +365,14 @@ namespace native_ice::bridge
         if (mCallbacks.onConnectedChanged) {
           mCallbacks.onConnectedChanged(mConnected);
         }
+      } else if (nowConnected && state == netlink::IceState::Completed) {
+        // libjuice may reach Connected on a fast TURN relay pair first and later nominate a direct pair at Completed.
+        const auto agent = GetAgent();
+        const bool nowRelay = mForceRelay || (agent && agent->IsUsingRelay());
+        if (nowRelay != mUsingRelay) {
+          mUsingRelay = nowRelay;
+          Log("Peer " + std::to_string(mRemoteId) + " path: " + (mUsingRelay ? "relay" : "direct"));
+        }
       }
       if (mOfferer && state == netlink::IceState::Failed &&
           (now - mLastRestart >= std::chrono::seconds(2)))
@@ -345,18 +382,25 @@ namespace native_ice::bridge
       }
     }
 
-    if (const auto agent = GetAgent(); gatheringDone && agent) {
-      const std::string localSdp = agent->LocalDescription();
+    const auto agentForGather = GetAgent();
+    const bool gatheringDeadlineReached =
+      !mHasLocalOffer && !mGatheringTimedOut && agentForGather && (now - mGatheringStartedAt >= kGatheringTimeout);
+    if (!mHasLocalOffer && agentForGather && (gatheringDone || gatheringDeadlineReached)) {
+      if (!gatheringDone) {
+        mGatheringTimedOut = true;
+      }
+      const std::string localSdp = agentForGather->LocalDescription();
       const auto msg = netlink::ParseLocalSdp(mLocalId, mRemoteId, localSdp, mForceRelay);
       if (!msg.has_value()) {
         Log("Peer " + std::to_string(mRemoteId) + " failed to parse local SDP");
-      } else {
+      } else if (!msg->candidates.empty() || gatheringDone) {
         mHasLocalOffer = true;
         mLastOfferSent = now;
         Log(
           "Peer " + std::to_string(mRemoteId) + " gathered " +
           std::to_string(msg->candidates.size()) + " local candidate(s)" +
-          (mForceRelay ? " (forceRelay)" : "")
+          (mForceRelay ? " (forceRelay)" : "") +
+          (gatheringDone ? "" : " (partial, slow server timed out)")
         );
         if (mCallbacks.onLocalCandidates) {
           mCallbacks.onLocalCandidates(*msg);
@@ -467,6 +511,9 @@ namespace native_ice::bridge
     }
     if (mOfferer && mOfferCooldownUntil.has_value()) {
       consider(*mOfferCooldownUntil);
+    }
+    if (!mHasLocalOffer && !mGatheringTimedOut && GetAgent()) {
+      consider(mGatheringStartedAt + kGatheringTimeout);
     }
     if (mOfferer && !mConnected && mHasLocalOffer &&
         (mState == netlink::IceState::New || mState == netlink::IceState::Checking))

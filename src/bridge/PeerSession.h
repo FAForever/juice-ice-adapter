@@ -98,6 +98,8 @@ namespace native_ice::bridge
     std::mutex mEventMutex;
     std::vector<netlink::IceState> mPendingStates;
     bool mPendingGatheringDone = false;
+    bool mHasPendingEchoReply = false;
+    std::array<std::uint8_t, 9> mPendingEchoReply{};
     std::atomic<bool> mSawEchoReply{false};
 
     netlink::IceState mState = netlink::IceState::New;
@@ -129,13 +131,16 @@ namespace native_ice::bridge
     std::array<std::uint8_t, 65536> mRecvBuf;
     std::string mRemoteUfrag;
     bool mHasLocalOffer = false;
+    bool mGatheringTimedOut = false;
     bool mAwaitingRestartAnswer = false;
     std::optional<netlink::CandidatesMessage> mDeferredRemoteMsg;
+    std::chrono::steady_clock::time_point mGatheringStartedAt{};
     std::chrono::steady_clock::time_point mLastOfferSent{};
     std::chrono::steady_clock::time_point mLastEchoSent{};
     std::chrono::steady_clock::time_point mLastEchoReply{};
     std::chrono::steady_clock::time_point mLastRestart{};
     std::optional<std::chrono::steady_clock::time_point> mOfferCooldownUntil;
+    static constexpr std::chrono::milliseconds kGatheringTimeout{3500};
     static constexpr std::chrono::seconds kInitialHandshakeTimeout{6};
     static constexpr std::chrono::seconds kMaxHandshakeTimeout{24};
     static constexpr std::chrono::seconds kReofferPause{5};

@@ -307,16 +307,22 @@ def check_cpp_examples() -> list[str]:
 
 
 def check_no_local_paths() -> list[str]:
-    """Reject machine-local file:// URIs and Windows drive paths in tracked Markdown files."""
+    """Reject machine-local file:// URIs and Windows drive paths in Markdown files."""
     errors: list[str] = []
     local_path_re = re.compile(r"file:///|[A-Za-z]:\\")
-    res = subprocess.run(
+    tracked = subprocess.run(
         ["git", "-C", str(ROOT), "ls-files", "*.md"],
         capture_output=True,
         text=True,
     )
-    if res.returncode == 0:
-        md_files = [ROOT / line for line in res.stdout.splitlines() if line.strip()]
+    untracked = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "--others", "--exclude-standard", "*.md"],
+        capture_output=True,
+        text=True,
+    )
+    if tracked.returncode == 0:
+        paths = tracked.stdout.splitlines() + (untracked.stdout.splitlines() if untracked.returncode == 0 else [])
+        md_files = [ROOT / line for line in dict.fromkeys(paths) if line.strip()]
     else:
         md_files = [
             p for p in ROOT.rglob("*.md")
@@ -331,6 +337,52 @@ def check_no_local_paths() -> list[str]:
                 errors.append(
                     f"LocalPath: {md.relative_to(ROOT)}:{lineno}: machine-local path '{m.group(0)}' is not allowed"
                 )
+    return errors
+
+
+def check_cmake_patches() -> list[str]:
+    """Verify every cmake/patches/*.patch is referenced in CMakeLists.txt and parses cleanly."""
+    errors: list[str] = []
+    patches_dir = ROOT / "cmake" / "patches"
+    if not patches_dir.exists():
+        return []
+    cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    for patch in sorted(patches_dir.glob("*.patch")):
+        if patch.name not in cmake_text:
+            errors.append(f"Patches: {patch.relative_to(ROOT).as_posix()} is not referenced in CMakeLists.txt")
+        res = subprocess.run(
+            ["git", "-C", str(ROOT), "apply", "--stat", str(patch)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            errors.append(f"Patches: {patch.relative_to(ROOT).as_posix()} failed 'git apply --stat': {detail}")
+    return errors
+
+
+def check_dependency_versions() -> list[str]:
+    """Verify FetchContent dependency tags in CMakeLists.txt match README.md and THIRD_PARTY_NOTICES.md."""
+    errors: list[str] = []
+    cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    notices_text = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+
+    deps = ("libjuice", "nlohmann_json", "googletest")
+    for dep in deps:
+        m = re.search(
+            rf"FetchContent_Declare\(\s*{dep}\b.*?GIT_TAG\s+([^\s)]+)",
+            cmake_text,
+            re.DOTALL,
+        )
+        if not m:
+            errors.append(f"Versions: could not find GIT_TAG for {dep} in CMakeLists.txt")
+            continue
+        tag = m.group(1)
+        if tag not in readme_text:
+            errors.append(f"Versions: README.md does not mention {dep} {tag} from CMakeLists.txt")
+        if tag not in notices_text:
+            errors.append(f"Versions: THIRD_PARTY_NOTICES.md does not mention {dep} {tag} from CMakeLists.txt")
     return errors
 
 
@@ -349,6 +401,8 @@ def main() -> int:
     errors.extend(check_cross_links(entries))
     errors.extend(check_urls(page_anchors, args.update_urls))
     errors.extend(check_no_local_paths())
+    errors.extend(check_cmake_patches())
+    errors.extend(check_dependency_versions())
     if args.compile_examples:
         errors.extend(check_cpp_examples())
 

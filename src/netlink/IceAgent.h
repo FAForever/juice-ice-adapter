@@ -24,6 +24,10 @@ namespace native_ice::netlink
   const char* IceStateName(IceState state);
   void SetIceLogCallback(std::function<void(const std::string&)> cb);
 
+  using DnsResolverFn = std::function<std::string(const std::string& host)>;
+  void SetDnsResolverForTesting(DnsResolverFn resolver);
+  void ClearDnsCacheForTesting();
+
   struct IceServerConfig
   {
     std::string stunHost;
@@ -33,6 +37,8 @@ namespace native_ice::netlink
     std::string turnUsername;
     std::string turnPassword;
   };
+
+  void PrefetchIceServers(const std::vector<IceServerConfig>& servers);
 
   struct SelectedIceEndpoints
   {

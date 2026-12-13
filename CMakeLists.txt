@@ -24,22 +24,31 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 if(NATIVE_ICE_LIBJUICE_DIR AND EXISTS "${NATIVE_ICE_LIBJUICE_DIR}/CMakeLists.txt")
   message(STATUS "Using local libjuice at: ${NATIVE_ICE_LIBJUICE_DIR}")
   add_subdirectory("${NATIVE_ICE_LIBJUICE_DIR}" "${CMAKE_BINARY_DIR}/_deps/libjuice" EXCLUDE_FROM_ALL)
+  set(_libjuice_check_dir "${NATIVE_ICE_LIBJUICE_DIR}")
 else()
   FetchContent_Declare(
     libjuice
     GIT_REPOSITORY https://github.com/paullouisageneau/libjuice.git
     GIT_TAG        v1.7.6
-    PATCH_COMMAND  git checkout -- src/
+    PATCH_COMMAND  git checkout -- include/ src/
       COMMAND      git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libjuice-skip-private-relay-pairs.patch"
+      COMMAND      git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libjuice-turn-release.patch"
+      COMMAND      git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libjuice-consent-requests.patch"
   )
   FetchContent_MakeAvailable(libjuice)
-  file(READ "${libjuice_SOURCE_DIR}/src/addr.h" _libjuice_addr_h)
-  string(FIND "${_libjuice_addr_h}" "addr_is_private" _libjuice_patched_idx)
-  if(_libjuice_patched_idx EQUAL -1)
-    message(FATAL_ERROR
-      "libjuice at ${libjuice_SOURCE_DIR} is missing cmake/patches/libjuice-skip-private-relay-pairs.patch. "
-      "Delete ${CMAKE_BINARY_DIR}/_deps/libjuice-* and reconfigure.")
-  endif()
+  set(_libjuice_check_dir "${libjuice_SOURCE_DIR}")
+endif()
+
+file(READ "${_libjuice_check_dir}/src/addr.h" _libjuice_addr_h)
+string(FIND "${_libjuice_addr_h}" "addr_is_private" _libjuice_patched_idx)
+file(READ "${_libjuice_check_dir}/include/juice/juice.h" _libjuice_juice_h)
+string(FIND "${_libjuice_juice_h}" "consent_from_requests" _libjuice_consent_idx)
+file(READ "${_libjuice_check_dir}/src/agent.c" _libjuice_agent_c)
+string(FIND "${_libjuice_agent_c}" "agent_release_turn_allocations" _libjuice_turn_release_idx)
+if(_libjuice_patched_idx EQUAL -1 OR _libjuice_consent_idx EQUAL -1 OR _libjuice_turn_release_idx EQUAL -1)
+  message(FATAL_ERROR
+    "libjuice at ${_libjuice_check_dir} is missing required patches in cmake/patches/. "
+    "Apply cmake/patches/*.patch (or delete ${CMAKE_BINARY_DIR}/_deps/libjuice-* when using FetchContent) and reconfigure.")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -53,13 +62,7 @@ FetchContent_Declare(
 set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(nlohmann_json)
 
-FetchContent_Declare(
-  googletest
-  GIT_REPOSITORY https://github.com/google/googletest.git
-  GIT_TAG        v1.15.2
-)
-set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(googletest)
+include(CTest)
 
 # ---------------------------------------------------------------------------
 # Core library: netlink + bridge
@@ -87,8 +90,9 @@ target_include_directories(native_ice_core
 
 target_link_libraries(native_ice_core
   PUBLIC
-    LibJuice::LibJuiceStatic
     nlohmann_json::nlohmann_json
+  PRIVATE
+    LibJuice::LibJuiceStatic
 )
 
 if(WIN32)
@@ -97,9 +101,9 @@ if(WIN32)
 endif()
 
 if(MSVC)
-  target_compile_options(native_ice_core PRIVATE /W4)
+  target_compile_options(native_ice_core PRIVATE /W4 /WX)
 else()
-  target_compile_options(native_ice_core PRIVATE -Wall -Wextra)
+  target_compile_options(native_ice_core PRIVATE -Wall -Wextra -Werror)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -119,39 +123,49 @@ if(WIN32)
 endif()
 
 if(MSVC)
-  target_compile_options(juice-ice-adapter PRIVATE /W4)
+  target_compile_options(juice-ice-adapter PRIVATE /W4 /WX)
 else()
-  target_compile_options(juice-ice-adapter PRIVATE -Wall -Wextra)
+  target_compile_options(juice-ice-adapter PRIVATE -Wall -Wextra -Werror)
 endif()
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-enable_testing()
-add_executable(native_ice_tests
-  tests/SmokeTests.cpp
-  tests/SignalTests.cpp
-  tests/PeerSessionTests.cpp
-  tests/RpcProtocolTests.cpp
-  tests/BridgeIntegrationTests.cpp
-)
-target_link_libraries(native_ice_tests
-  PRIVATE
-    native_ice_core
-    GTest::gtest_main
-)
-if(WIN32)
-  target_compile_definitions(native_ice_tests PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
-endif()
+if(BUILD_TESTING)
+  FetchContent_Declare(
+    googletest
+    GIT_REPOSITORY https://github.com/google/googletest.git
+    GIT_TAG        v1.15.2
+  )
+  set(gtest_force_shared_crt OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(googletest)
 
-if(MSVC)
-  target_compile_options(native_ice_tests PRIVATE /W4)
-else()
-  target_compile_options(native_ice_tests PRIVATE -Wall -Wextra)
-endif()
+  add_executable(native_ice_tests
+    tests/SmokeTests.cpp
+    tests/SignalTests.cpp
+    tests/PeerSessionTests.cpp
+    tests/RpcProtocolTests.cpp
+    tests/BridgeIntegrationTests.cpp
+    tests/LibjuiceBugTests.cpp
+  )
+  target_link_libraries(native_ice_tests
+    PRIVATE
+      native_ice_core
+      GTest::gtest_main
+  )
+  if(WIN32)
+    target_compile_definitions(native_ice_tests PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
+  endif()
 
-include(GoogleTest)
-gtest_discover_tests(native_ice_tests
-  PROPERTIES
-    TIMEOUT 15
-)
+  if(MSVC)
+    target_compile_options(native_ice_tests PRIVATE /W4 /WX)
+  else()
+    target_compile_options(native_ice_tests PRIVATE -Wall -Wextra -Werror)
+  endif()
+
+  include(GoogleTest)
+  gtest_discover_tests(native_ice_tests
+    PROPERTIES
+      TIMEOUT 15
+  )
+endif()

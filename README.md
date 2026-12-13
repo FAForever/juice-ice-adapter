@@ -8,14 +8,14 @@ Designed to be wire-compatible with vanilla **Forged Alliance** and FAF clients 
 - **Zero Java/JRE dependency & tiny footprint:** standalone native binary (`~660 KB`, static CRT on Windows) using **~5.6 MB RAM** vs **~224–231 MB RAM** for `faf-ice-adapter.jar` (**~40× less memory**).
 - **~5× faster startup & ~5–34× faster link setup:** RPC ready in **106–114 ms** (vs **506–624 ms**) and ICE link setup in **~99 ms** direct / **~648 ms** relay (vs **~3.2–3.35 s**), avoiding `ice4j`'s multi-second external STUN gathering stalls (`~14.6 s` in mixed `jar ↔ juice` compat runs vs `~0.9–1.5 s` in `juice ↔ juice`).
 - **Sub-millisecond adapter data plane:** **0.14–0.34 ms** local loopback RTT in `juice ↔ juice` direct and TURN relay tests (vs **0.95–2.68 ms** in `jar ↔ juice` compat and **75–95 ms** in `jar` benchmark runs), with lower tail spikes under severe impairment (`384–385 ms` max RTT vs `545–883 ms` under 150 ms ± 50 ms, 5% loss, 2 s partition).
-- **Event-driven data plane & packet-loss resilience:** readiness-driven `poll`/`WSAPoll` loop with wakeup channel and dynamic timeout (`timeBeginPeriod(1)` scoped to `--duplicate-ms > 0`), Windows `SIO_UDP_CONNRESET` resilience, automatic ICE restart on echo/data timeout, and optional `--duplicate-ms 20` (disabled `-1` by default; auto-skipped on TURN `relay`), cutting simulated 10% packet loss from **28** down to **3** lost pings in E2E tests.
+- **Event-driven data plane & packet-loss resilience:** readiness-driven `poll`/`WSAPoll` loop with wakeup channel and dynamic timeout (`timeBeginPeriod(1)` scoped to `--duplicate-ms > 0`), non-blocking STUN/TURN DNS cache pre-warmed on `setIceServers`, zero-lifetime TURN allocation release on close, peer-request ICE consent renewal under asymmetric loss, Windows `SIO_UDP_CONNRESET` resilience, automatic ICE restart on echo/data timeout, and optional `--duplicate-ms 20` (disabled `-1` by default; auto-skipped on TURN `relay` and re-enabled if `Completed` upgrades to direct P2P), cutting simulated 10% packet loss from **28** down to **3** lost pings in E2E tests.
 - **Embeddable C++20 core:** use as a drop-in CLI process or link `native_ice_core` directly into C++20 applications without IPC overhead.
 
 See [E2E tests and telemetry](docs/guides/e2e-and-telemetry.md) for benchmark methodology and charts.
 
 ## Download
 
-Prebuilt 64-bit binaries with static CRT (Windows) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/GodFuper/juice-ice-adapter/releases):
+Prebuilt 64-bit binaries with static CRT (Windows) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/FAForever/juice-ice-adapter/releases):
 
 - **Windows:** `juice-ice-adapter-<tag>-windows.exe` (standalone binary, no runtime DLL dependencies)
 - **Linux:** `juice-ice-adapter-<tag>-linux` (standalone binary; run `chmod +x` after manual download)
@@ -23,7 +23,7 @@ Prebuilt 64-bit binaries with static CRT (Windows) and `SHA256SUMS.txt` are publ
 ## Build
 
 Requires CMake 3.24+ and a C++20 compiler.
-By default, CMake fetches `libjuice` v1.7.4, `nlohmann/json` v3.11.3, and `googletest` v1.15.2 via `FetchContent` (or you can pass `-DNATIVE_ICE_LIBJUICE_DIR=<path>` to use a local `libjuice` copy).
+By default, CMake fetches `libjuice` v1.7.6 (and applies the patches in `cmake/patches/`), `nlohmann/json` v3.11.3, and `googletest` v1.15.2 via `FetchContent` (or you can pass `-DNATIVE_ICE_LIBJUICE_DIR=<path>` to use a local patched `libjuice` copy).
 
 ```powershell
 cmake --preset windows-x64-release

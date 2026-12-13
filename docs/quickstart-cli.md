@@ -4,7 +4,7 @@ Start a working [Bridge](learn.md#bridge) process that accepts [JSON-RPC](learn.
 
 ## 1. Get the binary
 
-Download the standalone binary for your platform from [GitHub Releases](https://github.com/GodFuper/juice-ice-adapter/releases), or build it from source following the [Build instructions](../README.md#build).
+Download the standalone binary for your platform from [GitHub Releases](https://github.com/FAForever/juice-ice-adapter/releases), or build it from source following the [Build instructions](../README.md#build).
 
 ## 2. Start the Bridge
 

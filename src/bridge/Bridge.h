@@ -81,6 +81,7 @@ namespace native_ice::bridge
     void CloseAllPeers();
     void SendGpgMessage(const GpgMessage& msg);
     void QueueOrSendLobbyMessage(const GpgMessage& msg);
+    void QueueRpcOutgoing();
     void FlushTcp(SocketHandle& sock, std::vector<std::uint8_t>& outBuf);
 
     PeerSession* EnsurePeer(const std::string& login, std::int64_t remoteId, bool offerer);

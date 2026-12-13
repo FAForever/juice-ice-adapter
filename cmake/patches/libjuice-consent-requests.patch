@@ -1,0 +1,77 @@
+diff --git a/include/juice/juice.h b/include/juice/juice.h
+--- a/include/juice/juice.h
++++ b/include/juice/juice.h
+@@ -116,6 +116,11 @@ typedef struct juice_config {
+ 
+ 	void *user_ptr;
+ 
++	// When true, an authenticated STUN Binding request from the peer on a succeeded pair renews that pair's
++	// consent as an answer to our own check does. Consent then expires only after 30 s with neither our checks
++	// answered nor any of the peer's checks arriving. Off by default (RFC 7675 counts only answers).
++	bool consent_from_requests;
++
+ } juice_config_t;
+ 
+ JUICE_EXPORT juice_agent_t *juice_create(const juice_config_t *config);
+diff --git a/src/agent.c b/src/agent.c
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -98,6 +98,7 @@ juice_agent_t *agent_create(const juice_config_t *config) {
+ 	bool alloc_failed = false;
+ 	agent->ice_tcp_mode = JUICE_ICE_TCP_MODE_NONE;
+ 	agent->config.concurrency_mode = config->concurrency_mode;
++	agent->config.consent_from_requests = config->consent_from_requests;
+ 	agent->config.stun_server_host = alloc_string_copy(config->stun_server_host, &alloc_failed);
+ 	agent->config.stun_server_port = config->stun_server_port;
+ 	agent->config.bind_address = alloc_string_copy(config->bind_address, &alloc_failed);
+@@ -1556,6 +1557,27 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
+ 			JLOG_ERROR("Failed to send STUN Binding response");
+ 			return -1;
+ 		}
++		// Renew consent from the peer's own authenticated check on a succeeded pair when
++		// consent_from_requests is enabled, guarded against replayed/retransmitted transaction ids.
++		// Each fresh consent check uses a new random transaction id (RFC 7675 section 5.1).
++		if (agent->config.consent_from_requests && pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED) {
++			bool seen = false;
++			for (int i = 0; i < ICE_CONSENT_REQUEST_IDS; ++i) {
++				if (memcmp(pair->consent_request_ids[i], msg->transaction_id, STUN_TRANSACTION_ID_SIZE) == 0) {
++					seen = true;
++					break;
++				}
++			}
++			if (!seen) {
++				memcpy(
++					pair->consent_request_ids[pair->consent_request_next],
++					msg->transaction_id,
++					STUN_TRANSACTION_ID_SIZE
++				);
++				pair->consent_request_next = (pair->consent_request_next + 1) % ICE_CONSENT_REQUEST_IDS;
++				pair->consent_expiry = current_timestamp() + CONSENT_TIMEOUT;
++			}
++		}
+ 		// Triggered check
+ 		// RFC 8445: If the state of that pair is Succeeded, nothing further is done. If the state
+ 		// of that pair is In-Progress, [...] the agent MUST [...] trigger a new connectivity check
+diff --git a/src/ice.h b/src/ice.h
+--- a/src/ice.h
++++ b/src/ice.h
+@@ -72,6 +72,8 @@ typedef enum ice_candidate_pair_state {
+ 	ICE_CANDIDATE_PAIR_STATE_FROZEN,
+ } ice_candidate_pair_state_t;
+ 
++#define ICE_CONSENT_REQUEST_IDS 8
++
+ typedef struct ice_candidate_pair {
+ 	ice_candidate_t *local;
+ 	ice_candidate_t *remote;
+@@ -80,6 +82,10 @@ typedef struct ice_candidate_pair {
+ 	bool nominated;
+ 	bool nomination_requested;
+ 	timestamp_t consent_expiry;
++	// Transaction ids of the last peer requests that renewed consent (STUN_TRANSACTION_ID_SIZE = 12 bytes)
++	// and the ring-buffer write index.
++	uint8_t consent_request_ids[ICE_CONSENT_REQUEST_IDS][12];
++	uint8_t consent_request_next;
+ } ice_candidate_pair_t;
+ 
+ typedef enum ice_resolve_mode {

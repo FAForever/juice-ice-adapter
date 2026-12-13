@@ -2,7 +2,7 @@
 
 ### Issue tracker
 
-Issues and specs are tracked in GitHub Issues (`GodFuper/juice-ice-adapter`). See `docs/agents/issue-tracker.md`.
+Issues and specs are tracked in GitHub Issues (`FAForever/juice-ice-adapter`). See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
@@ -18,3 +18,4 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/ag
 - When changing CLI flags, JSON-RPC methods, peer/GPGNet lifecycle, or public headers in `native_ice_core`, update `docs/reference.md` (and check `#java-ice-adapter-compatibility`).
 - When changing headings or adding/renaming pages in `docs/` (tracked in `docs/urls.txt`), run `scripts/check-docs.py --update-urls` (and link new pages in `docs/README.md`).
 - After pushing multi-threaded C++ changes, check that the CI `linux-tsan` job passes.
+- When changing `cmake/patches/*`, delete `build/<preset>/_deps/libjuice-subbuild` before reconfiguring so `FetchContent` re-applies patches.

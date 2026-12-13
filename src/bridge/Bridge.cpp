@@ -268,6 +268,15 @@ namespace native_ice::bridge
     mWakeup.Signal();
   }
 
+  void Bridge::QueueRpcOutgoing()
+  {
+    const auto lines = mRpc.DrainOutgoing();
+    for (const auto& line : lines) {
+      const auto* ptr = reinterpret_cast<const std::uint8_t*>(line.data());
+      mRpcOut.insert(mRpcOut.end(), ptr, ptr + line.size());
+    }
+  }
+
   int Bridge::Run()
   {
     if (!Listen()) {
@@ -290,14 +299,6 @@ namespace native_ice::bridge
       }
     } timerGuard(mOptions.duplicateMs > 0);
 #endif
-
-    auto queueRpcOutgoing = [&]() {
-      const auto lines = mRpc.DrainOutgoing();
-      for (const auto& line : lines) {
-        const auto* ptr = reinterpret_cast<const std::uint8_t*>(line.data());
-        mRpcOut.insert(mRpcOut.end(), ptr, ptr + line.size());
-      }
-    };
 
     while (!mQuit) {
       mPollFds.clear();
@@ -425,7 +426,7 @@ namespace native_ice::bridge
       }
       CheckSessionHoldTimeout(now);
 
-      queueRpcOutgoing();
+      QueueRpcOutgoing();
       if (!mRpcOut.empty()) {
         FlushTcp(mRpcClient, mRpcOut);
       }
@@ -443,15 +444,7 @@ namespace native_ice::bridge
     ReadRpc();
     ReadGpg();
 
-    auto queueRpcOutgoing = [&]() {
-      const auto lines = mRpc.DrainOutgoing();
-      for (const auto& line : lines) {
-        const auto* ptr = reinterpret_cast<const std::uint8_t*>(line.data());
-        mRpcOut.insert(mRpcOut.end(), ptr, ptr + line.size());
-      }
-    };
-
-    queueRpcOutgoing();
+    QueueRpcOutgoing();
     FlushTcp(mRpcClient, mRpcOut);
     FlushTcp(mGpgClient, mGpgOut);
 
@@ -464,7 +457,7 @@ namespace native_ice::bridge
     }
     CheckSessionHoldTimeout(now);
 
-    queueRpcOutgoing();
+    QueueRpcOutgoing();
     FlushTcp(mRpcClient, mRpcOut);
     FlushTcp(mGpgClient, mGpgOut);
   }
@@ -600,11 +593,7 @@ namespace native_ice::bridge
     }
 
     if (parseError) {
-      const auto lines = mRpc.DrainOutgoing();
-      for (const auto& line : lines) {
-        const auto* ptr = reinterpret_cast<const std::uint8_t*>(line.data());
-        mRpcOut.insert(mRpcOut.end(), ptr, ptr + line.size());
-      }
+      QueueRpcOutgoing();
       FlushTcp(mRpcClient, mRpcOut);
       HandleRpcClientLost("RPC client sent malformed JSON, disconnected");
       return;
@@ -905,6 +894,7 @@ namespace native_ice::bridge
     };
     cb.onSetIceServers = [this](const nlohmann::json& servers) {
       mIceServers = netlink::ParseIceServersJson(servers);
+      netlink::PrefetchIceServers(mIceServers);
       std::size_t stunCount = 0;
       std::size_t turnCount = 0;
       std::string summary;

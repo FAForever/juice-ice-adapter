@@ -30,6 +30,10 @@ By contrast:
    - Adds `agent_should_pair_relay_with_remote()` in `src/agent.c` (`agent_add_local_relayed_candidate` and `agent_add_candidate_pairs_for_remote`): skips pairing a **public** (`!addr_is_private`) local `RELAYED` candidate with a **private/local** (`addr_is_private`) remote candidate.
    - Direct `(host/srflx, remote host)` pairs remain untouched (LAN direct connectivity still works), and local/private TURN servers (such as `127.0.0.1` in `compat_test.go`) still pair with local/private remote candidates.
 
+3. **Added [libjuice-turn-release.patch](../../cmake/patches/libjuice-turn-release.patch) and [libjuice-consent-requests.patch](../../cmake/patches/libjuice-consent-requests.patch):**
+   - `libjuice-turn-release.patch`: sends a TURN `Refresh` with `LIFETIME=0` (RFC 8656 §7) in `agent_destroy` for every active relay allocation before closing the connection, preventing `486 Allocation Quota Reached` on `coturn` during reconnects.
+   - `libjuice-consent-requests.patch`: adds opt-in `juice_config_t.consent_from_requests` (enabled in `IceAgent::Start`) with an 8-entry transaction-ID replay ring buffer so authenticated incoming STUN Binding checks from the peer renew `consent_expiry` under asymmetric packet loss.
+
 ---
 
 ## 3. Verification Results
