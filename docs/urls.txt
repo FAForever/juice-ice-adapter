@@ -36,6 +36,7 @@ reference.md
 reference.md#--bind-address
 reference.md#--duplicate-ms
 reference.md#--force-relay
+reference.md#--force-turn-relay
 reference.md#--game-address
 reference.md#--game-id
 reference.md#--gpgnet-port
@@ -44,6 +45,8 @@ reference.md#--lobby-port
 reference.md#--log-file
 reference.md#--login
 reference.md#--rpc-port
+reference.md#--user-id
+reference.md#--user-name
 reference.md#bridge
 reference.md#bridgeoptions
 reference.md#buildremotesdp

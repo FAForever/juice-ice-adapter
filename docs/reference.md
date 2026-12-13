@@ -14,6 +14,14 @@ Parsed by [`ParseBridgeArgs`](#parsebridgeargs) into [`BridgeOptions`](#bridgeop
 
 Sets the local numeric player ID (`std::int64_t`, default `0`). Used in [Bridge](learn.md#bridge) and [Signalling](learn.md#signalling).
 
+### --user-id
+
+```text
+--user-id <player_id>
+```
+
+Alias for `--id` for CLI compatibility with `java-ice-adapter`. See [Bridge](learn.md#bridge).
+
 ### --login
 
 ```text
@@ -21,6 +29,14 @@ Sets the local numeric player ID (`std::int64_t`, default `0`). Used in [Bridge]
 ```
 
 Sets the local player login name (`std::string`, default `""`). Sent in `CreateLobby` over [GPGNet](learn.md#gpgnet).
+
+### --user-name
+
+```text
+--user-name <login>
+```
+
+Alias for `--login` for CLI compatibility with `java-ice-adapter`. See [GPGNet](learn.md#gpgnet).
 
 ### --rpc-port
 
@@ -53,6 +69,14 @@ Sets the local UDP **Lobby Port** (`1..65535`; `0` selects a free port in `20000
 ```
 
 Enables **Force Relay** mode so only TURN `relay` **Candidates** are exchanged during [Signalling](learn.md#signalling).
+
+### --force-turn-relay
+
+```text
+--force-turn-relay
+```
+
+Alias for `--force-relay` for CLI compatibility with `java-ice-adapter`. See [Signalling](learn.md#signalling).
 
 ### --duplicate-ms
 

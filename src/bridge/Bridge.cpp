@@ -107,11 +107,11 @@ namespace native_ice::bridge
 
     for (int i = 1; i < argc; ++i) {
       const std::string arg = argv[i];
-      if (arg == "--id") {
+      if (arg == "--id" || arg == "--user-id") {
         if (const char* v = nextVal(i)) opt.id = std::atoll(v);
       } else if (arg == "--game-id") {
         nextVal(i);
-      } else if (arg == "--login") {
+      } else if (arg == "--login" || arg == "--user-name") {
         if (const char* v = nextVal(i)) opt.login = v;
       } else if (arg == "--rpc-port") {
         if (const char* v = nextVal(i)) opt.rpcPort = ParsePortArg(v);
@@ -119,7 +119,7 @@ namespace native_ice::bridge
         if (const char* v = nextVal(i)) opt.gpgnetPort = ParsePortArg(v);
       } else if (arg == "--lobby-port") {
         if (const char* v = nextVal(i)) opt.lobbyPort = ParsePortArg(v);
-      } else if (arg == "--force-relay") {
+      } else if (arg == "--force-relay" || arg == "--force-turn-relay") {
         opt.forceRelay = true;
       } else if (arg == "--duplicate-ms") {
         if (const char* v = nextVal(i)) {

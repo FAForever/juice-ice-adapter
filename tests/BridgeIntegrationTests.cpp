@@ -505,6 +505,24 @@ TEST(BridgeIntegrationTests, ParseBridgeArgsIgnoresUnknownFlags)
   EXPECT_TRUE(opt.forceRelay);
 }
 
+TEST(BridgeIntegrationTests, ParseBridgeArgsSupportsJavaAndGoCliAliases)
+{
+  const char* argv[] = {
+    "juice-ice-adapter",
+    "--user-id", "4242",
+    "--user-name", "AliasPlayer",
+    "--rpc-port", "5001",
+    "--gpgnet-port", "5002",
+    "--force-turn-relay"
+  };
+  const BridgeOptions opt = ParseBridgeArgs(10, const_cast<char**>(argv));
+  EXPECT_EQ(opt.id, 4242);
+  EXPECT_EQ(opt.login, "AliasPlayer");
+  EXPECT_EQ(opt.rpcPort, 5001);
+  EXPECT_EQ(opt.gpgnetPort, 5002);
+  EXPECT_TRUE(opt.forceRelay);
+}
+
 TEST(BridgeIntegrationTests, ConnectToPeerSkipsFailedPeerStart)
 {
   ASSERT_TRUE(SocketsInit());
