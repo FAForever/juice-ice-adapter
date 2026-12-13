@@ -175,7 +175,7 @@ namespace native_ice::bridge
 #else
     localtime_r(&tt, &tmBuf);
 #endif
-    char ts[32];
+    char ts[96];
     std::snprintf(
       ts,
       sizeof(ts),
