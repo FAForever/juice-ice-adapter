@@ -551,7 +551,7 @@ namespace native_ice::netlink {
   public:
     IceAgent(std::string bindAddress, IceAgentCallbacks callbacks);
     ~IceAgent();
-    bool Start(const std::vector<IceServerConfig>& servers, bool forceRelay = false);
+    bool Start(const std::vector<IceServerConfig>& servers, bool forceRelay = false, bool controlling = true);
     bool SetRemoteDescription(const std::string& sdp);
     void SetRemoteGatheringDone();
     std::string LocalDescription() const;
@@ -563,7 +563,7 @@ namespace native_ice::netlink {
 }
 ```
 
-RAII wrapper around `libjuice`'s `juice_agent_t`. `Start()` resolves STUN/TURN hostnames through the non-blocking DNS cache, enables peer-request consent renewal (`consent_from_requests`) to survive asymmetric packet loss, and returns `false` (destroying the agent) if gathering fails. `Close()` (and `~IceAgent()`) sends a zero-lifetime TURN `Refresh` to release active TURN allocations before tearing down the socket. See [Peer Session](learn.md#peer-session).
+RAII wrapper around `libjuice`'s `juice_agent_t`. `Start()` pre-initializes `libjuice`'s CRC32 lookup table via `std::call_once`, sets `ice_role` (`JUICE_ICE_ROLE_CONTROLLING` when `controlling` is `true`, `JUICE_ICE_ROLE_CONTROLLED` when `false`, matching RFC 8445 / `java-ice-adapter` offerer/answerer roles), resolves STUN/TURN hostnames through the non-blocking DNS cache, enables peer-request consent renewal (`consent_from_requests`) to survive asymmetric packet loss, and returns `false` (destroying the agent) if gathering fails. `Close()` (and `~IceAgent()`) sends a zero-lifetime TURN `Refresh` to release active TURN allocations before tearing down the socket. See [Peer Session](learn.md#peer-session).
 
 ### Candidate
 

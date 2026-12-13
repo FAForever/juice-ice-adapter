@@ -34,6 +34,7 @@ else()
       COMMAND      git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libjuice-skip-private-relay-pairs.patch"
       COMMAND      git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libjuice-turn-release.patch"
       COMMAND      git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libjuice-consent-requests.patch"
+      COMMAND      git apply --whitespace=nowarn "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/libjuice-ice-role.patch"
   )
   FetchContent_MakeAvailable(libjuice)
   set(_libjuice_check_dir "${libjuice_SOURCE_DIR}")
@@ -43,9 +44,10 @@ file(READ "${_libjuice_check_dir}/src/addr.h" _libjuice_addr_h)
 string(FIND "${_libjuice_addr_h}" "addr_is_private" _libjuice_patched_idx)
 file(READ "${_libjuice_check_dir}/include/juice/juice.h" _libjuice_juice_h)
 string(FIND "${_libjuice_juice_h}" "consent_from_requests" _libjuice_consent_idx)
+string(FIND "${_libjuice_juice_h}" "ice_role" _libjuice_role_idx)
 file(READ "${_libjuice_check_dir}/src/agent.c" _libjuice_agent_c)
 string(FIND "${_libjuice_agent_c}" "agent_release_turn_allocations" _libjuice_turn_release_idx)
-if(_libjuice_patched_idx EQUAL -1 OR _libjuice_consent_idx EQUAL -1 OR _libjuice_turn_release_idx EQUAL -1)
+if(_libjuice_patched_idx EQUAL -1 OR _libjuice_consent_idx EQUAL -1 OR _libjuice_role_idx EQUAL -1 OR _libjuice_turn_release_idx EQUAL -1)
   message(FATAL_ERROR
     "libjuice at ${_libjuice_check_dir} is missing required patches in cmake/patches/. "
     "Apply cmake/patches/*.patch (or delete ${CMAKE_BINARY_DIR}/_deps/libjuice-* when using FetchContent) and reconfigure.")

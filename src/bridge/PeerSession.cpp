@@ -151,7 +151,7 @@ namespace native_ice::bridge
       std::lock_guard lock(mAgentMutex);
       mAgent = newAgent;
     }
-    if (!newAgent->Start(mServers, mForceRelay)) {
+    if (!newAgent->Start(mServers, mForceRelay, mOfferer)) {
       std::lock_guard lock(mAgentMutex);
       if (mAgent == newAgent) {
         mAgent.reset();

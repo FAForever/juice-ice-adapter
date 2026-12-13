@@ -74,7 +74,7 @@ namespace native_ice::netlink
     IceAgent(const IceAgent&) = delete;
     IceAgent& operator=(const IceAgent&) = delete;
 
-    bool Start(const std::vector<IceServerConfig>& servers, bool forceRelay = false);
+    bool Start(const std::vector<IceServerConfig>& servers, bool forceRelay = false, bool controlling = true);
     bool SetRemoteDescription(const std::string& sdp);
     void SetRemoteGatheringDone();
 

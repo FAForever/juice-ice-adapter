@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -16,6 +17,8 @@
 #ifndef _WIN32
 #include <netdb.h>
 #endif
+
+extern "C" std::uint32_t juice_crc32(const void* data, std::size_t size);
 
 namespace native_ice::netlink
 {
@@ -348,7 +351,7 @@ namespace native_ice::netlink
     return selected;
   }
 
-  bool IceAgent::Start(const std::vector<IceServerConfig>& servers, bool forceRelay)
+  bool IceAgent::Start(const std::vector<IceServerConfig>& servers, bool forceRelay, bool controlling)
   {
     {
       std::lock_guard lock(mMutex);
@@ -357,9 +360,15 @@ namespace native_ice::netlink
       }
     }
 
+    // Pre-initialize libjuice's static CRC32 lookup table before spawning agent threads
+    // (libjuice lazily populates it without synchronization on first STUN FINGERPRINT check).
+    static std::once_flag crcInitOnce;
+    std::call_once(crcInitOnce, [] { juice_crc32("", 0); });
+
     juice_config_t config{};
     config.concurrency_mode = JUICE_CONCURRENCY_MODE_THREAD;
     config.consent_from_requests = true;
+    config.ice_role = controlling ? JUICE_ICE_ROLE_CONTROLLING : JUICE_ICE_ROLE_CONTROLLED;
 
     const SelectedIceEndpoints selected = SelectIceEndpoints(servers, forceRelay);
     const std::string resolvedStunHost = ResolveHostCached(selected.stunHost);

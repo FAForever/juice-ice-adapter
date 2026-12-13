@@ -1041,3 +1041,70 @@ TEST(LibjuiceBugTests, UnreachableFirstTurnServerDoesNotBlockPeerSessionConnecti
   CloseSocket(gameSockA);
   CloseSocket(gameSockB);
 }
+
+TEST(LibjuiceBugTests, OffererAndAnswererHaveNoIceRoleConflict)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::atomic<int> roleConflicts{0};
+  SetIceLogCallback([&](const std::string& msg) {
+    if (msg.find("role conflict") != std::string::npos) {
+      roleConflicts.fetch_add(1);
+    }
+  });
+
+  std::uint16_t gamePortA = 0;
+  std::uint16_t gamePortB = 0;
+  SocketHandle gameSockA = BindUdpLoopback("127.0.0.1", gamePortA);
+  SocketHandle gameSockB = BindUdpLoopback("127.0.0.1", gamePortB);
+  ASSERT_NE(gameSockA, kInvalidSocket);
+  ASSERT_NE(gameSockB, kInvalidSocket);
+
+  std::optional<CandidatesMessage> offerFromA;
+  std::optional<CandidatesMessage> answerFromB;
+
+  PeerSessionCallbacks cbA;
+  cbA.onLocalCandidates = [&](const CandidatesMessage& msg) { offerFromA = msg; };
+  PeerSessionCallbacks cbB;
+  cbB.onLocalCandidates = [&](const CandidatesMessage& msg) { answerFromB = msg; };
+
+  PeerSession sessionA(1, 2, "Bob", true, false, "127.0.0.1", "127.0.0.1", gamePortA, cbA, -1);
+  PeerSession sessionB(2, 1, "Alice", false, false, "127.0.0.1", "127.0.0.1", gamePortB, cbB, -1);
+
+  ASSERT_TRUE(sessionA.Start({}));
+  ASSERT_TRUE(sessionB.Start({}));
+
+  bool forwardedOffer = false;
+  bool forwardedAnswer = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto now = std::chrono::steady_clock::now();
+    sessionA.Tick(now);
+    sessionB.Tick(now);
+
+    if (!forwardedOffer && offerFromA.has_value()) {
+      forwardedOffer = true;
+      sessionB.OnRemoteIceMsg(*offerFromA);
+    }
+    if (!forwardedAnswer && answerFromB.has_value()) {
+      forwardedAnswer = true;
+      sessionA.OnRemoteIceMsg(*answerFromB);
+    }
+    if (sessionA.IsConnected() && sessionB.IsConnected() &&
+        sessionA.State() == IceState::Completed && sessionB.State() == IceState::Completed) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  EXPECT_TRUE(sessionA.IsConnected());
+  EXPECT_TRUE(sessionB.IsConnected());
+  EXPECT_EQ(roleConflicts.load(), 0);
+
+  sessionA.Close();
+  sessionB.Close();
+  SetIceLogCallback(nullptr);
+  CloseSocket(gameSockA);
+  CloseSocket(gameSockB);
+}

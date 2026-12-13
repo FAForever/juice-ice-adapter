@@ -1,0 +1,47 @@
+diff --git a/include/juice/juice.h b/include/juice/juice.h
+--- a/include/juice/juice.h
++++ b/include/juice/juice.h
+@@ -95,6 +95,12 @@ typedef enum juice_ice_tcp_mode {
+ 	JUICE_ICE_TCP_MODE_ACTIVE,   // ICE-TCP will operate as a client
+ } juice_ice_tcp_mode_t;
+ 
++typedef enum juice_ice_role {
++	JUICE_ICE_ROLE_UNKNOWN = 0, // Infer role from call order (default)
++	JUICE_ICE_ROLE_CONTROLLED,
++	JUICE_ICE_ROLE_CONTROLLING,
++} juice_ice_role_t;
++
+ typedef struct juice_config {
+ 	juice_concurrency_mode_t concurrency_mode;
+ 
+@@ -121,6 +127,8 @@ typedef struct juice_config {
+ 	// answered nor any of the peer's checks arriving. Off by default (RFC 7675 counts only answers).
+ 	bool consent_from_requests;
+ 
++	juice_ice_role_t ice_role;
++
+ } juice_config_t;
+ 
+ JUICE_EXPORT juice_agent_t *juice_create(const juice_config_t *config);
+diff --git a/src/agent.c b/src/agent.c
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -133,7 +133,17 @@ juice_agent_t *agent_create(const juice_config_t *config) {
+ 	}
+ 
+ 	agent->state = JUICE_STATE_DISCONNECTED;
+-	agent->mode = AGENT_MODE_UNKNOWN;
++	switch (config->ice_role) {
++	case JUICE_ICE_ROLE_CONTROLLED:
++		agent->mode = AGENT_MODE_CONTROLLED;
++		break;
++	case JUICE_ICE_ROLE_CONTROLLING:
++		agent->mode = AGENT_MODE_CONTROLLING;
++		break;
++	default:
++		agent->mode = AGENT_MODE_UNKNOWN;
++		break;
++	}
+ 	agent->selected_entry = NULL;
+ 
+ 	agent->conn_index = -1;
