@@ -15,7 +15,7 @@ See [E2E tests and telemetry](docs/guides/e2e-and-telemetry.md) for benchmark me
 
 ## Download
 
-Prebuilt 64-bit binaries with static CRT (Windows) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/FAForever/juice-ice-adapter/releases):
+Prebuilt 64-bit binaries with static CRT (Windows) and `juice-ice-adapter-<tag>-SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/FAForever/juice-ice-adapter/releases) and mirrored to the FAF downloads bucket (Cloudflare R2):
 
 - **Windows:** `juice-ice-adapter-<tag>-windows.exe` (standalone binary, no runtime DLL dependencies)
 - **Linux:** `juice-ice-adapter-<tag>-linux` (standalone binary; run `chmod +x` after manual download)
@@ -45,7 +45,7 @@ For step-by-step walkthroughs, see [Quick start: CLI Bridge](docs/quickstart-cli
 ## CI & Releases
 
 - **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** runs `build-and-test` (`windows-2022` and `ubuntu-latest`, including `ctest`, Go E2E suite, and `scripts/check-docs.py`) and `sanitizers` (`linux-asan` / `linux-tsan`) on every push/PR to `master`. The `net-compat` job (`faf-ice-adapter.jar` compatibility matrix) is triggered manually via `workflow_dispatch`.
-- **Releases ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** triggered by pushing a `v*` tag or via `workflow_dispatch`; builds, tests, and publishes `juice-ice-adapter-<tag>-windows.exe`, `juice-ice-adapter-<tag>-linux`, and `SHA256SUMS.txt` to GitHub Releases.
+- **Releases ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** triggered by pushing a `v*` tag or via `workflow_dispatch`; builds, tests, and publishes `juice-ice-adapter-<tag>-windows.exe`, `juice-ice-adapter-<tag>-linux`, and `juice-ice-adapter-<tag>-SHA256SUMS.txt` to GitHub Releases and uploads them to R2 (`deploy` environment).
 
 ## Documentation
 
