@@ -187,12 +187,10 @@ namespace native_ice::bridge
     mLastRestart = now;
     mLastEchoSent = now;
     mLastEchoReply = now;
-    mHasLocalOffer = false;
     mAwaitingRestartAnswer = mOfferer;
     mDeferredRemoteMsg.reset();
     ClearPendingDuplicates();
     mState = netlink::IceState::New;
-    mUsingRelay = false;
     if (mConnected) {
       mConnected = false;
       if (mCallbacks.onConnectedChanged) {

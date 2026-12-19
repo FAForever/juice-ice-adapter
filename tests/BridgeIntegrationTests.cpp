@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1266,44 +1268,116 @@ TEST(BridgeIntegrationTests, ParseBridgeArgsRejectsTrailingGarbage)
 TEST(BridgeIntegrationTests, ReadRpcHandlesManyPipelinedLinesAndMalformedDisconnect)
 {
   ASSERT_TRUE(SocketsInit());
+  const auto logPath = std::filesystem::temp_directory_path() /
+    ("jia_rpc_pipeline_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".log");
+  int statusReplies = 0;
+  bool sawParseError = false;
+  bool stopped = false;
+  {
+    Logger log(logPath.string());
+    BridgeOptions opts;
+    opts.id = 1;
+    opts.login = "Pipelined";
+    Bridge bridge(opts, log);
+    ASSERT_TRUE(bridge.Listen());
+
+    SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+    ASSERT_NE(rpc, kInvalidSocket);
+
+    std::string batch;
+    for (int i = 1; i <= 50; ++i) {
+      batch += R"({"jsonrpc":"2.0","id":)" + std::to_string(i) + R"(,"method":"status","params":[]})" "\n";
+    }
+    batch += "{malformed\n";
+    const int sent = send(rpc, batch.data(), static_cast<int>(batch.size()), 0);
+    ASSERT_EQ(sent, static_cast<int>(batch.size()));
+
+    std::string buf;
+    std::vector<nlohmann::json> msgs;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline &&
+           !(bridge.IsStopped() && statusReplies == 50 && sawParseError))
+    {
+      if (!bridge.IsStopped()) {
+        bridge.PollOnce();
+      }
+      DrainRpcLines(rpc, buf, msgs);
+      for (const auto& m : msgs) {
+        if (m.contains("id") && m["id"].is_number_integer() && m.contains("result")) {
+          ++statusReplies;
+        } else if (m.contains("error") && m["error"].value("code", 0) == -32700) {
+          sawParseError = true;
+        }
+      }
+      msgs.clear();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    stopped = bridge.IsStopped();
+    CloseSocket(rpc);
+  }
+  EXPECT_EQ(statusReplies, 50);
+  EXPECT_TRUE(sawParseError);
+  EXPECT_TRUE(stopped);
+
+  std::ifstream in(logPath);
+  std::string line;
+  int disconnectLines = 0;
+  while (std::getline(in, line)) {
+    if (line.find("disconnected") != std::string::npos) {
+      ++disconnectLines;
+    }
+  }
+  in.close();
+  std::filesystem::remove(logPath);
+  EXPECT_EQ(disconnectLines, 1);
+}
+
+TEST(BridgeIntegrationTests, SendToGpgNetStringifiesOutOfRangeIntegers)
+{
+  ASSERT_TRUE(SocketsInit());
   Logger log("");
   BridgeOptions opts;
   opts.id = 1;
-  opts.login = "Pipelined";
+  opts.login = "GpgIntRange";
   Bridge bridge(opts, log);
   ASSERT_TRUE(bridge.Listen());
 
   SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+  SocketHandle gpg = ConnectTcpLoopback(bridge.GpgnetPort());
   ASSERT_NE(rpc, kInvalidSocket);
+  ASSERT_NE(gpg, kInvalidSocket);
 
-  std::string batch;
-  for (int i = 1; i <= 50; ++i) {
-    batch += R"({"jsonrpc":"2.0","id":)" + std::to_string(i) + R"(,"method":"status","params":[]})" "\n";
-  }
-  batch += "{malformed\n";
-  const int sent = send(rpc, batch.data(), static_cast<int>(batch.size()), 0);
-  ASSERT_EQ(sent, static_cast<int>(batch.size()));
-
-  std::string buf;
-  std::vector<nlohmann::json> msgs;
-  int statusReplies = 0;
-  bool sawParseError = false;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (std::chrono::steady_clock::now() < deadline && !bridge.IsStopped()) {
+  for (int i = 0; i < 10; ++i) {
     bridge.PollOnce();
-    DrainRpcLines(rpc, buf, msgs);
-    for (const auto& m : msgs) {
-      if (m.contains("id") && m["id"].is_number_integer() && m.contains("result")) {
-        ++statusReplies;
-      } else if (m.contains("error") && m["error"].value("code", 0) == -32700) {
-        sawParseError = true;
-      }
-    }
-    msgs.clear();
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
-  EXPECT_EQ(statusReplies, 50);
-  EXPECT_TRUE(sawParseError);
-  EXPECT_TRUE(bridge.IsStopped());
+
+  SendRpcLine(rpc, {
+    {"jsonrpc", "2.0"},
+    {"id", 1},
+    {"method", "sendToGpgNet"},
+    {"params", {"TestCmd", {42, 3000000000ULL, -3000000000LL}}}
+  });
+
+  GpgDecoder dec;
+  std::vector<GpgMessage> msgs;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline && msgs.empty()) {
+    bridge.PollOnce();
+    DrainGpgMessages(gpg, dec, msgs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  ASSERT_EQ(msgs.size(), 1u);
+  EXPECT_EQ(msgs[0].command, "TestCmd");
+  ASSERT_EQ(msgs[0].args.size(), 3u);
+  ASSERT_TRUE(std::holds_alternative<std::int32_t>(msgs[0].args[0]));
+  EXPECT_EQ(std::get<std::int32_t>(msgs[0].args[0]), 42);
+  ASSERT_TRUE(std::holds_alternative<std::string>(msgs[0].args[1]));
+  EXPECT_EQ(std::get<std::string>(msgs[0].args[1]), "3000000000");
+  ASSERT_TRUE(std::holds_alternative<std::string>(msgs[0].args[2]));
+  EXPECT_EQ(std::get<std::string>(msgs[0].args[2]), "-3000000000");
+
+  CloseSocket(gpg);
   CloseSocket(rpc);
 }
