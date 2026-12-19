@@ -48,7 +48,7 @@ namespace native_ice::bridge
     for (auto& slot : mPendingOutbound) {
       slot.pkt.reserve(1500);
     }
-    if (mDuplicateMs > 0) {
+    if (mDuplicateMs > 0 && !mForceRelay) {
       for (auto& slot : mPendingDuplicates) {
         slot.pkt.reserve(1500);
       }
@@ -83,7 +83,7 @@ namespace native_ice::bridge
     if (!mOfferer) {
       return true;
     }
-    return CreateAndStartAgent();
+    return CreateAndStartAgent(now);
   }
 
   std::shared_ptr<netlink::IceAgent> PeerSession::GetAgent() const
@@ -100,7 +100,7 @@ namespace native_ice::bridge
     return {};
   }
 
-  bool PeerSession::CreateAndStartAgent()
+  void PeerSession::ResetAgentAndPendingState(bool clearDuplicates)
   {
     std::shared_ptr<netlink::IceAgent> oldAgent;
     {
@@ -118,10 +118,22 @@ namespace native_ice::bridge
       mPendingGatheringDone = false;
       mHasPendingEchoReply = false;
     }
+    if (clearDuplicates) {
+      ClearPendingDuplicates();
+    }
     mHasLocalOffer = false;
     mGatheringTimedOut = false;
-    mGatheringStartedAt = std::chrono::steady_clock::now();
     mSawEchoReply.store(false);
+    mUsingRelay = false;
+  }
+
+  bool PeerSession::CreateAndStartAgent(std::chrono::steady_clock::time_point now)
+  {
+    ResetAgentAndPendingState(false);
+    mGatheringStartedAt = now;
+    if (mBeforeAgentStart && !mBeforeAgentStart()) {
+      return false;
+    }
 
     netlink::IceAgentCallbacks cb;
     cb.onStateChanged = [this](netlink::IceState state) {
@@ -171,6 +183,7 @@ namespace native_ice::bridge
   void PeerSession::RestartAgent(std::chrono::steady_clock::time_point now, const char* reason)
   {
     Log("Peer " + std::to_string(mRemoteId) + " restarting ICE (" + (reason ? reason : "unknown") + ")");
+    mOfferCooldownUntil.reset();
     mLastRestart = now;
     mLastEchoSent = now;
     mLastEchoReply = now;
@@ -179,13 +192,14 @@ namespace native_ice::bridge
     mDeferredRemoteMsg.reset();
     ClearPendingDuplicates();
     mState = netlink::IceState::New;
+    mUsingRelay = false;
     if (mConnected) {
       mConnected = false;
       if (mCallbacks.onConnectedChanged) {
         mCallbacks.onConnectedChanged(false);
       }
     }
-    if (!CreateAndStartAgent()) {
+    if (!CreateAndStartAgent(now)) {
       if (mOfferer) {
         Log("Peer " + std::to_string(mRemoteId) + " failed to restart ICE agent, retrying in 5s");
         mOfferCooldownUntil = now + kReofferPause;
@@ -201,7 +215,7 @@ namespace native_ice::bridge
       return;
     }
     if (!mOfferer && !GetAgent()) {
-      if (!CreateAndStartAgent()) {
+      if (!CreateAndStartAgent(std::chrono::steady_clock::now())) {
         Log("Peer " + std::to_string(mRemoteId) + " failed to start ICE agent on initial offer");
         return;
       }
@@ -383,8 +397,16 @@ namespace native_ice::bridge
       }
     }
 
+    if (mOfferer && mOfferCooldownUntil.has_value()) {
+      if (now >= *mOfferCooldownUntil) {
+        mOfferCooldownUntil.reset();
+        RestartAgent(now, "handshake timeout");
+      }
+      return;
+    }
+
     if (mOfferer && mState == netlink::IceState::Failed &&
-        (now - mLastRestart >= std::chrono::seconds(2)))
+        (now - mLastRestart >= kFailedRestartCooldown))
     {
       RestartAgent(now, "ice failed");
       return;
@@ -417,7 +439,7 @@ namespace native_ice::bridge
     }
 
     if (mOfferer && !mConnected && mHasLocalOffer && mDeferredRemoteMsg.has_value() &&
-        (now - mLastOfferSent >= std::chrono::milliseconds(300)))
+        (now - mLastOfferSent >= kDeferredRemoteDelay))
     {
       auto deferred = std::move(*mDeferredRemoteMsg);
       mDeferredRemoteMsg.reset();
@@ -431,28 +453,12 @@ namespace native_ice::bridge
       }
     }
 
-    if (mOfferer && mOfferCooldownUntil.has_value()) {
-      if (now >= *mOfferCooldownUntil) {
-        mOfferCooldownUntil.reset();
-        RestartAgent(now, "handshake timeout");
-      }
-      return;
-    }
-
     if (mOfferer && !mConnected && mHasLocalOffer &&
         (mState == netlink::IceState::New || mState == netlink::IceState::Checking) &&
         (now - mLastOfferSent >= mHandshakeTimeout))
     {
       Log("Peer " + std::to_string(mRemoteId) + " handshake timeout, re-offering in 5s");
-      std::shared_ptr<netlink::IceAgent> oldAgent;
-      {
-        std::lock_guard lock(mAgentMutex);
-        oldAgent = std::move(mAgent);
-      }
-      if (oldAgent) {
-        oldAgent->Close();
-      }
-      mHasLocalOffer = false;
+      ResetAgentAndPendingState(true);
       mAwaitingRestartAnswer = false;
       mDeferredRemoteMsg.reset();
       mState = netlink::IceState::New;
@@ -470,7 +476,7 @@ namespace native_ice::bridge
     }
 
     if (const auto agent = GetAgent(); mOfferer && mConnected && agent) {
-      if (now - mLastEchoSent >= std::chrono::seconds(1)) {
+      if (now - mLastEchoSent >= kEchoInterval) {
         mLastEchoSent = now;
         const auto ms = static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count()
@@ -478,7 +484,7 @@ namespace native_ice::bridge
         const auto echo = EncodeEchoPacket(ms);
         agent->Send(echo.data(), echo.size());
       }
-      if (now - mLastEchoReply >= std::chrono::seconds(10)) {
+      if (now - mLastEchoReply >= kEchoTimeout) {
         RestartAgent(now, "echo timeout");
       }
     }
@@ -508,14 +514,14 @@ namespace native_ice::bridge
       consider(mPendingDuplicates[mDupHead].sendAt);
     }
     if (mOfferer && mConnected) {
-      consider(mLastEchoSent + std::chrono::seconds(1));
-      consider(mLastEchoReply + std::chrono::seconds(10));
+      consider(mLastEchoSent + kEchoInterval);
+      consider(mLastEchoReply + kEchoTimeout);
     }
-    if (mOfferer && mState == netlink::IceState::Failed) {
-      consider(mLastRestart + std::chrono::seconds(2));
+    if (mOfferer && mState == netlink::IceState::Failed && !mOfferCooldownUntil.has_value()) {
+      consider(mLastRestart + kFailedRestartCooldown);
     }
     if (mOfferer && !mConnected && mHasLocalOffer && mDeferredRemoteMsg.has_value()) {
-      consider(mLastOfferSent + std::chrono::milliseconds(300));
+      consider(mLastOfferSent + kDeferredRemoteDelay);
     }
     if (mOfferer && mOfferCooldownUntil.has_value()) {
       consider(*mOfferCooldownUntil);

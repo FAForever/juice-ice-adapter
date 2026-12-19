@@ -25,7 +25,7 @@ namespace native_ice::bridge
     std::string login;
     std::uint16_t rpcPort = 0;
     std::uint16_t gpgnetPort = 0;
-    std::uint16_t lobbyPort = 0; // 0: pick free UDP port in 20000+ range
+    std::uint16_t lobbyPort = 0; // 0: pick OS ephemeral UDP port (fallback 20000..20999)
     bool forceRelay = false;
     int duplicateMs = -1; // -1: off (default), 0..500: resend UDP payload copy after N ms (auto-skipped on relay)
     std::string bindAddress;
@@ -100,6 +100,7 @@ namespace native_ice::bridge
     std::uint16_t mLobbyPort = 0;
 
     std::string mRpcIn;
+    std::size_t mRpcInPos = 0;
     std::vector<std::uint8_t> mRpcOut;
     GpgDecoder mGpgIn;
     std::vector<std::uint8_t> mGpgOut;

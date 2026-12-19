@@ -68,7 +68,10 @@ namespace native_ice::bridge
     void SimulateIceStateForTesting(netlink::IceState state);
 
   private:
-    bool CreateAndStartAgent();
+    friend struct PeerSessionTestAccess;
+
+    void ResetAgentAndPendingState(bool clearDuplicates);
+    bool CreateAndStartAgent(std::chrono::steady_clock::time_point now);
     void RestartAgent(std::chrono::steady_clock::time_point now, const char* reason);
     void OnIceData(const std::uint8_t* data, std::size_t size);
     std::shared_ptr<netlink::IceAgent> GetAgent() const;
@@ -145,6 +148,11 @@ namespace native_ice::bridge
     static constexpr std::chrono::seconds kInitialHandshakeTimeout{6};
     static constexpr std::chrono::seconds kMaxHandshakeTimeout{24};
     static constexpr std::chrono::seconds kReofferPause{5};
+    static constexpr std::chrono::seconds kFailedRestartCooldown{2};
+    static constexpr std::chrono::seconds kEchoInterval{1};
+    static constexpr std::chrono::seconds kEchoTimeout{10};
+    static constexpr std::chrono::milliseconds kDeferredRemoteDelay{300};
     std::chrono::seconds mHandshakeTimeout = kInitialHandshakeTimeout;
+    std::function<bool()> mBeforeAgentStart;
   };
 } // namespace native_ice::bridge

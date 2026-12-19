@@ -6,6 +6,8 @@ namespace native_ice::bridge
 {
   namespace
   {
+    constexpr std::size_t kMaxGpgFrameBytes = 4 * 1024 * 1024;
+
     std::uint32_t ReadU32(const std::uint8_t* p)
     {
       return static_cast<std::uint32_t>(p[0]) |
@@ -75,6 +77,14 @@ namespace native_ice::bridge
     args.reserve(argCount);
 
     for (std::uint32_t i = 0; i < argCount; ++i) {
+      if (pos - mReadPos > kMaxGpgFrameBytes) {
+        if (invalid != nullptr) {
+          *invalid = true;
+        }
+        mBuf.clear();
+        mReadPos = 0;
+        return false;
+      }
       if (end - pos < 1) {
         return false;
       }
@@ -92,7 +102,7 @@ namespace native_ice::bridge
         }
         const std::uint32_t strLen = ReadU32(mBuf.data() + pos);
         pos += 4;
-        if (strLen > 1024 * 1024) {
+        if (strLen > 1024 * 1024 || (pos - mReadPos) + strLen > kMaxGpgFrameBytes) {
           if (invalid != nullptr) {
             *invalid = true;
           }

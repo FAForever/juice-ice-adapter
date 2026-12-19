@@ -161,6 +161,13 @@ TEST(SignalTests, RejectsMalformedCandidatesAndSdpInputs)
     ))
   );
   EXPECT_TRUE(badServers.empty());
+
+  // Port tokens with trailing garbage must not be partially parsed by stoi.
+  const auto trailingGarbage = ParseIceServersJson(nlohmann::json::parse(
+    R"([{"urls":"stun:stun.example.com:1234abc"}])"
+  ));
+  ASSERT_EQ(trailingGarbage.size(), 1u);
+  EXPECT_EQ(trailingGarbage[0].stunPort, 3478);
 }
 
 TEST(SignalTests, SelectIceEndpointsHandlesForceRelayAndTurnFallback)

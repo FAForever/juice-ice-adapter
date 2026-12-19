@@ -36,28 +36,34 @@ namespace native_ice::netlink
       }
       return IceState::Disconnected;
     }
+  } // namespace
 
-    void OnJuiceStateChanged(juice_agent_t* /*agent*/, juice_state_t state, void* userPtr)
+  struct IceAgentTrampoline
+  {
+    static void OnStateChanged(juice_agent_t* /*agent*/, juice_state_t state, void* userPtr)
     {
       if (auto* self = static_cast<IceAgent*>(userPtr)) {
         self->DispatchStateChanged(MapJuiceState(state));
       }
     }
 
-    void OnJuiceGatheringDone(juice_agent_t* /*agent*/, void* userPtr)
+    static void OnGatheringDone(juice_agent_t* /*agent*/, void* userPtr)
     {
       if (auto* self = static_cast<IceAgent*>(userPtr)) {
         self->DispatchGatheringDone();
       }
     }
 
-    void OnJuiceRecv(juice_agent_t* /*agent*/, const char* data, std::size_t size, void* userPtr)
+    static void OnRecv(juice_agent_t* /*agent*/, const char* data, std::size_t size, void* userPtr)
     {
       if (auto* self = static_cast<IceAgent*>(userPtr)) {
         self->DispatchRecv(data, size);
       }
     }
+  };
 
+  namespace
+  {
     std::mutex gLogMutex;
     std::function<void(const std::string&)> gLogCallback;
     juice_log_level_t gConfiguredLogLevel = JUICE_LOG_LEVEL_WARN;
@@ -398,9 +404,9 @@ namespace native_ice::netlink
       config.bind_address = mBindAddress.c_str();
     }
 
-    config.cb_state_changed = &OnJuiceStateChanged;
-    config.cb_gathering_done = &OnJuiceGatheringDone;
-    config.cb_recv = &OnJuiceRecv;
+    config.cb_state_changed = &IceAgentTrampoline::OnStateChanged;
+    config.cb_gathering_done = &IceAgentTrampoline::OnGatheringDone;
+    config.cb_recv = &IceAgentTrampoline::OnRecv;
     config.user_ptr = this;
 
     juice_agent* agent = juice_create(&config);

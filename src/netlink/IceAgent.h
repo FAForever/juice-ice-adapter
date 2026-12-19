@@ -84,12 +84,12 @@ namespace native_ice::netlink
     bool Send(const std::uint8_t* data, std::size_t size);
     void Close();
 
-    // Internal dispatchers called by libjuice C callbacks.
+  private:
+    friend struct IceAgentTrampoline;
     void DispatchStateChanged(IceState state);
     void DispatchGatheringDone();
     void DispatchRecv(const char* data, std::size_t size);
 
-  private:
     std::string mBindAddress;
     IceAgentCallbacks mCallbacks;
 

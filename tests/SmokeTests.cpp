@@ -96,3 +96,23 @@ TEST(SmokeTests, GpgNetRejectsUnknownArgumentTag)
   EXPECT_FALSE(invalid);
   EXPECT_EQ(out.command, "GameState");
 }
+
+TEST(SmokeTests, GpgNetRejectsFrameExceedingTotalLimit)
+{
+  using namespace native_ice::bridge;
+  // 5 string args of 1 MiB each would pass per-arg limit (1 MiB) and argCount (4096),
+  // but must be rejected by the 4 MiB total frame budget.
+  GpgMessage huge{"Huge", {}};
+  const std::string oneMb(1024 * 1024, 'x');
+  for (int i = 0; i < 5; ++i) {
+    huge.args.emplace_back(oneMb);
+  }
+  const auto bytes = EncodeGpgMessage(huge);
+
+  GpgDecoder decoder;
+  decoder.Feed(bytes.data(), bytes.size());
+  GpgMessage out;
+  bool invalid = false;
+  EXPECT_FALSE(decoder.Pop(out, &invalid));
+  EXPECT_TRUE(invalid);
+}

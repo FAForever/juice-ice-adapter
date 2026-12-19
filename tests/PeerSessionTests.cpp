@@ -902,3 +902,126 @@ TEST(PeerSessionTests, OffererRestartsAfterEarlyFailedCooldown)
   offerer.Close();
   CloseSocket(gameSock);
 }
+
+namespace native_ice::bridge
+{
+  struct PeerSessionTestAccess
+  {
+    static void SetBeforeAgentStart(PeerSession& s, std::function<bool()> hook)
+    {
+      s.mBeforeAgentStart = std::move(hook);
+    }
+    static bool HasAgent(const PeerSession& s)
+    {
+      return s.GetAgent() != nullptr;
+    }
+    static bool HasOfferCooldown(const PeerSession& s)
+    {
+      return s.mOfferCooldownUntil.has_value();
+    }
+    static void SetHasLocalOffer(PeerSession& s, bool hasOffer, std::chrono::steady_clock::time_point lastOffer)
+    {
+      s.mHasLocalOffer = hasOffer;
+      s.mLastOfferSent = lastOffer;
+    }
+  };
+} // namespace native_ice::bridge
+
+TEST(PeerSessionTests, OffererDoesNotDoubleRestartWhenFailedDuringCooldown)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t gamePort = 0;
+  SocketHandle gameSock = BindUdpLoopback("127.0.0.1", gamePort);
+  ASSERT_NE(gameSock, kInvalidSocket);
+
+  std::vector<std::string> logs;
+  PeerSessionCallbacks cb;
+  cb.onLog = [&](const std::string& msg) { logs.push_back(msg); };
+
+  PeerSession offerer(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", gamePort, cb);
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(offerer.Start({}));
+
+  PeerSessionTestAccess::SetHasLocalOffer(offerer, true, t0);
+  // Enter 5s handshake-timeout cooldown at t0 + 7s.
+  offerer.Tick(t0 + std::chrono::seconds(7));
+  ASSERT_TRUE(PeerSessionTestAccess::HasOfferCooldown(offerer));
+  EXPECT_FALSE(PeerSessionTestAccess::HasAgent(offerer));
+
+  // Failed event arrives during active cooldown: must NOT restart early and must keep single wakeup.
+  offerer.SimulateIceStateForTesting(IceState::Failed);
+  offerer.Tick(t0 + std::chrono::seconds(10));
+  EXPECT_TRUE(PeerSessionTestAccess::HasOfferCooldown(offerer));
+  EXPECT_FALSE(PeerSessionTestAccess::HasAgent(offerer));
+  const auto wakeup = offerer.NextWakeup();
+  ASSERT_TRUE(wakeup.has_value());
+  EXPECT_EQ(*wakeup, t0 + std::chrono::seconds(12));
+
+  // After cooldown expires, Tick restarts exactly once.
+  offerer.Tick(t0 + std::chrono::seconds(12));
+  EXPECT_FALSE(PeerSessionTestAccess::HasOfferCooldown(offerer));
+  EXPECT_TRUE(PeerSessionTestAccess::HasAgent(offerer));
+  const auto restarts = std::count_if(logs.begin(), logs.end(), [](const std::string& line) {
+    return line.find("restarting ICE") != std::string::npos;
+  });
+  EXPECT_EQ(restarts, 1);
+
+  offerer.Close();
+  CloseSocket(gameSock);
+}
+
+TEST(PeerSessionTests, OffererRetriesAfterRestartAgentFailure)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t gamePort = 0;
+  SocketHandle gameSock = BindUdpLoopback("127.0.0.1", gamePort);
+  ASSERT_NE(gameSock, kInvalidSocket);
+
+  std::vector<std::string> logs;
+  PeerSessionCallbacks cb;
+  cb.onLog = [&](const std::string& msg) { logs.push_back(msg); };
+
+  PeerSession offerer(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", gamePort, cb);
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(offerer.Start({}));
+
+  int startAttempts = 0;
+  PeerSessionTestAccess::SetBeforeAgentStart(offerer, [&]() {
+    ++startAttempts;
+    return startAttempts > 1; // fail first restart, succeed on retry
+  });
+
+  offerer.SimulateIceStateForTesting(IceState::Failed);
+  offerer.Tick(t0 + std::chrono::seconds(3));
+  EXPECT_EQ(startAttempts, 1);
+  EXPECT_FALSE(PeerSessionTestAccess::HasAgent(offerer));
+  EXPECT_TRUE(PeerSessionTestAccess::HasOfferCooldown(offerer));
+  EXPECT_TRUE(std::any_of(logs.begin(), logs.end(), [](const std::string& line) {
+    return line.find("failed to restart ICE agent, retrying in 5s") != std::string::npos;
+  }));
+
+  // Remote ICE message during cooldown must be ignored (no agent created).
+  CandidatesMessage remote;
+  remote.srcId = 2;
+  remote.destId = 1;
+  remote.ufrag = "u";
+  remote.password = "p";
+  offerer.OnRemoteIceMsg(remote);
+  EXPECT_FALSE(PeerSessionTestAccess::HasAgent(offerer));
+
+  // Before cooldown expires: no retry yet.
+  offerer.Tick(t0 + std::chrono::seconds(7));
+  EXPECT_EQ(startAttempts, 1);
+  EXPECT_FALSE(PeerSessionTestAccess::HasAgent(offerer));
+
+  // At cooldown expiry (t0 + 3s + 5s = t0 + 8s): retries and succeeds.
+  offerer.Tick(t0 + std::chrono::seconds(8));
+  EXPECT_EQ(startAttempts, 2);
+  EXPECT_TRUE(PeerSessionTestAccess::HasAgent(offerer));
+  EXPECT_FALSE(PeerSessionTestAccess::HasOfferCooldown(offerer));
+
+  offerer.Close();
+  CloseSocket(gameSock);
+}

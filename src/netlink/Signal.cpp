@@ -112,15 +112,9 @@ namespace native_ice::netlink
       std::uint16_t port = (scheme == "turns" || scheme == "stuns") ? 5349 : 3478;
 
       auto parsePortStr = [&](const std::string& portStr) {
-        if (portStr.empty()) {
-          return;
-        }
-        try {
-          const int parsedPort = std::stoi(portStr);
-          if (parsedPort > 0 && parsedPort <= 65535) {
-            port = static_cast<std::uint16_t>(parsedPort);
-          }
-        } catch (...) {
+        int parsedPort = 0;
+        if (ParseStrictInt(portStr, parsedPort) && parsedPort > 0 && parsedPort <= 65535) {
+          port = static_cast<std::uint16_t>(parsedPort);
         }
       };
 

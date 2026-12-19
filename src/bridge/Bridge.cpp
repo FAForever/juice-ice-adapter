@@ -3,10 +3,13 @@
 #include "netlink/Signal.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
+#include <string_view>
 #include <thread>
 
 #ifdef _WIN32
@@ -17,14 +20,23 @@ namespace native_ice::bridge
 {
   namespace
   {
-    std::uint16_t ParsePortArg(const char* v)
+    template <typename IntT>
+    bool ParseStrictInt(const char* v, IntT& out)
     {
       if (v == nullptr || *v == '\0') {
-        return 0;
+        return false;
       }
-      char* end = nullptr;
-      const long parsed = std::strtol(v, &end, 10);
-      if (end == v || *end != '\0' || parsed <= 0 || parsed > 65535) {
+      const std::string_view sv(v);
+      const char* begin = sv.data();
+      const char* end = begin + sv.size();
+      const auto [ptr, ec] = std::from_chars(begin, end, out);
+      return ec == std::errc{} && ptr == end;
+    }
+
+    std::uint16_t ParsePortArg(const char* v)
+    {
+      std::int64_t parsed = 0;
+      if (!ParseStrictInt(v, parsed) || parsed <= 0 || parsed > 65535) {
         return 0;
       }
       return static_cast<std::uint16_t>(parsed);
@@ -81,8 +93,22 @@ namespace native_ice::bridge
         return args;
       }
       for (const auto& item : arr) {
-        if (item.is_number_integer()) {
-          args.emplace_back(item.get<std::int32_t>());
+        if (item.is_number_unsigned()) {
+          const auto uval = item.get<std::uint64_t>();
+          if (uval <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            args.emplace_back(static_cast<std::int32_t>(uval));
+          } else {
+            args.emplace_back(item.dump());
+          }
+        } else if (item.is_number_integer()) {
+          const auto sval = item.get<std::int64_t>();
+          if (sval >= std::numeric_limits<std::int32_t>::min() &&
+              sval <= std::numeric_limits<std::int32_t>::max())
+          {
+            args.emplace_back(static_cast<std::int32_t>(sval));
+          } else {
+            args.emplace_back(item.dump());
+          }
         } else if (item.is_boolean()) {
           args.emplace_back(static_cast<std::int32_t>(item.get<bool>() ? 1 : 0));
         } else if (item.is_string()) {
@@ -108,7 +134,12 @@ namespace native_ice::bridge
     for (int i = 1; i < argc; ++i) {
       const std::string arg = argv[i];
       if (arg == "--id" || arg == "--user-id") {
-        if (const char* v = nextVal(i)) opt.id = std::atoll(v);
+        if (const char* v = nextVal(i)) {
+          std::int64_t parsed = 0;
+          if (ParseStrictInt(v, parsed)) {
+            opt.id = parsed;
+          }
+        }
       } else if (arg == "--game-id") {
         nextVal(i);
       } else if (arg == "--login" || arg == "--user-name") {
@@ -126,9 +157,8 @@ namespace native_ice::bridge
           if (std::string(v) == "off") {
             opt.duplicateMs = -1;
           } else {
-            char* end = nullptr;
-            const long parsed = std::strtol(v, &end, 10);
-            if (end != v && *end == '\0') {
+            std::int64_t parsed = 0;
+            if (ParseStrictInt(v, parsed)) {
               if (parsed < 0) {
                 opt.duplicateMs = -1;
               } else {
@@ -251,6 +281,7 @@ namespace native_ice::bridge
       CloseSocket(mGpgListen);
       mActualRpcPort = 0;
       mActualGpgnetPort = 0;
+      mLobbyPort = 0;
       return false;
     }
 
@@ -517,6 +548,7 @@ namespace native_ice::bridge
     CloseSocket(mRpcClient);
     mRpc.OnClientDisconnected();
     mRpcIn.clear();
+    mRpcInPos = 0;
     mRpcOut.clear();
     mLog.Write(logReason);
     if (!IsInActiveMatch()) {
@@ -540,6 +572,7 @@ namespace native_ice::bridge
       mRpc.OnClientDisconnected();
     }
     mRpcIn.clear();
+    mRpcInPos = 0;
     mRpcOut.clear();
     mRpcClient = client;
     mRpc.OnClientConnected();
@@ -557,7 +590,7 @@ namespace native_ice::bridge
     while (true) {
       const int n = recv(mRpcClient, buf, sizeof(buf), 0);
       if (n > 0) {
-        if (mRpcIn.size() + static_cast<std::size_t>(n) > 1024 * 1024) {
+        if ((mRpcIn.size() - mRpcInPos) + static_cast<std::size_t>(n) > 1024 * 1024) {
           HandleRpcClientLost("RPC client exceeded input buffer limit, disconnected");
           return;
         }
@@ -578,9 +611,9 @@ namespace native_ice::bridge
 
     bool parseError = false;
     std::size_t pos = 0;
-    while ((pos = mRpcIn.find('\n')) != std::string::npos) {
-      std::string line = mRpcIn.substr(0, pos);
-      mRpcIn.erase(0, pos + 1);
+    while ((pos = mRpcIn.find('\n', mRpcInPos)) != std::string::npos) {
+      std::string line = mRpcIn.substr(mRpcInPos, pos - mRpcInPos);
+      mRpcInPos = pos + 1;
       if (!line.empty() && line.back() == '\r') {
         line.pop_back();
       }
@@ -591,11 +624,20 @@ namespace native_ice::bridge
         }
       }
     }
+    if (mRpcInPos == mRpcIn.size()) {
+      mRpcIn.clear();
+      mRpcInPos = 0;
+    } else if (mRpcInPos > 4096) {
+      mRpcIn.erase(0, mRpcInPos);
+      mRpcInPos = 0;
+    }
 
     if (parseError) {
       QueueRpcOutgoing();
       FlushTcp(mRpcClient, mRpcOut);
-      HandleRpcClientLost("RPC client sent malformed JSON, disconnected");
+      if (mRpcClient != kInvalidSocket) {
+        HandleRpcClientLost("RPC client sent malformed JSON, disconnected");
+      }
       return;
     }
 
@@ -743,7 +785,6 @@ namespace native_ice::bridge
     }
     const auto bytes = EncodeGpgMessage(msg);
     mGpgOut.insert(mGpgOut.end(), bytes.begin(), bytes.end());
-    FlushTcp(mGpgClient, mGpgOut);
   }
 
   void Bridge::QueueOrSendLobbyMessage(const GpgMessage& msg)
