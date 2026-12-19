@@ -10,3 +10,7 @@ Review guidelines for `juice-ice-adapter` (checked during code review).
 ## Third-Party Patches (`libjuice`)
 
 - Keep all `libjuice` fixes as minimal, targeted patches in `cmake/patches/` rather than committing edits inside `build/_deps/`, and ensure `CMakeLists.txt` still verifies patch markers for local `-DNATIVE_ICE_LIBJUICE_DIR` builds.
+
+## Input Boundaries
+
+- Catch `nlohmann::json::exception` or verify field types before calling `.value()` / `.get()` on untrusted JSON (`iceMsg`, `setIceServers`).

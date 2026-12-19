@@ -185,7 +185,14 @@ namespace native_ice::bridge
         mCallbacks.onConnectedChanged(false);
       }
     }
-    CreateAndStartAgent();
+    if (!CreateAndStartAgent()) {
+      if (mOfferer) {
+        Log("Peer " + std::to_string(mRemoteId) + " failed to restart ICE agent, retrying in 5s");
+        mOfferCooldownUntil = now + kReofferPause;
+      } else {
+        Log("Peer " + std::to_string(mRemoteId) + " failed to restart ICE agent");
+      }
+    }
   }
 
   void PeerSession::OnRemoteIceMsg(const netlink::CandidatesMessage& msg)
@@ -374,12 +381,13 @@ namespace native_ice::bridge
           Log("Peer " + std::to_string(mRemoteId) + " path: " + (mUsingRelay ? "relay" : "direct"));
         }
       }
-      if (mOfferer && state == netlink::IceState::Failed &&
-          (now - mLastRestart >= std::chrono::seconds(2)))
-      {
-        RestartAgent(now, "ice failed");
-        return;
-      }
+    }
+
+    if (mOfferer && mState == netlink::IceState::Failed &&
+        (now - mLastRestart >= std::chrono::seconds(2)))
+    {
+      RestartAgent(now, "ice failed");
+      return;
     }
 
     const auto agentForGather = GetAgent();
@@ -593,5 +601,11 @@ namespace native_ice::bridge
       agent.reset();
     }
     CloseSocket(mUdp);
+  }
+
+  void PeerSession::SimulateIceStateForTesting(netlink::IceState state)
+  {
+    std::lock_guard lock(mEventMutex);
+    mPendingStates.push_back(state);
   }
 } // namespace native_ice::bridge

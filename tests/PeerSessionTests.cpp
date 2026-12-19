@@ -2,6 +2,7 @@
 #include "bridge/PeerSession.h"
 #include "bridge/Socket.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <optional>
@@ -865,4 +866,39 @@ TEST(PeerSessionTests, OffererConnectsImmediatelyWhenBrandNewAnswererSendsNewUfr
   answerer2.Close();
   CloseSocket(gameSockA);
   CloseSocket(gameSockB);
+}
+
+TEST(PeerSessionTests, OffererRestartsAfterEarlyFailedCooldown)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t gamePort = 0;
+  SocketHandle gameSock = BindUdpLoopback("127.0.0.1", gamePort);
+  ASSERT_NE(gameSock, kInvalidSocket);
+
+  std::vector<std::string> logs;
+  PeerSessionCallbacks cb;
+  cb.onLog = [&](const std::string& msg) { logs.push_back(msg); };
+
+  PeerSession offerer(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", gamePort, cb);
+  const auto t0 = std::chrono::steady_clock::now();
+  ASSERT_TRUE(offerer.Start({}));
+
+  // Failed arrives within the 2s restart throttle: must stay Failed until cooldown expires.
+  offerer.SimulateIceStateForTesting(IceState::Failed);
+  offerer.Tick(t0 + std::chrono::milliseconds(500));
+  EXPECT_EQ(offerer.State(), IceState::Failed);
+  const auto wakeup = offerer.NextWakeup();
+  ASSERT_TRUE(wakeup.has_value());
+  EXPECT_GT(*wakeup, t0 + std::chrono::milliseconds(500));
+
+  // Once the 2s cooldown passes, Tick must restart even with no new Failed event.
+  offerer.Tick(t0 + std::chrono::milliseconds(2500));
+  EXPECT_EQ(offerer.State(), IceState::New);
+  EXPECT_TRUE(std::any_of(logs.begin(), logs.end(), [](const std::string& line) {
+    return line.find("restarting ICE (ice failed)") != std::string::npos;
+  }));
+
+  offerer.Close();
+  CloseSocket(gameSock);
 }

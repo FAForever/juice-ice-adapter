@@ -65,6 +65,7 @@ namespace native_ice::bridge
     const std::string& RemoteLogin() const { return mRemoteLogin; }
     bool IsOfferer() const { return mOfferer; }
     void Close();
+    void SimulateIceStateForTesting(netlink::IceState state);
 
   private:
     bool CreateAndStartAgent();

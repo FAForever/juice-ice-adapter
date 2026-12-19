@@ -214,6 +214,24 @@ TEST(RpcProtocolTests, HandlesNotificationsAndInvalidIceMsgPayloads)
   EXPECT_FALSE(iceCalled);
 }
 
+TEST(RpcProtocolTests, CatchesJsonTypeErrorThrownByCallback)
+{
+  RpcProtocol rpc;
+  rpc.OnClientConnected();
+  RpcCallbacks cb;
+  cb.onIceMsg = [](std::int64_t, const nlohmann::json& payload) {
+    // Same access pattern as ParseCandidatesJson on a wrong-typed field.
+    (void)payload.value("port", 0);
+  };
+
+  EXPECT_NO_THROW(
+    rpc.HandleLine(R"({"jsonrpc":"2.0","id":1,"method":"iceMsg","params":[2,{"port":"6112"}]})", cb)
+  );
+  const auto out = rpc.DrainOutgoing();
+  ASSERT_EQ(out.size(), 1u);
+  EXPECT_EQ(nlohmann::json::parse(out[0])["error"]["code"], -32602);
+}
+
 TEST(RpcProtocolTests, CapsPendingNotificationsWhileDisconnected)
 {
   RpcProtocol rpc;

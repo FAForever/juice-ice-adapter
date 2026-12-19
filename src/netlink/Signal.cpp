@@ -165,40 +165,44 @@ namespace native_ice::netlink
       return std::nullopt;
     }
 
-    CandidatesMessage msg;
-    msg.srcId = j.value("srcId", std::int64_t{0});
-    msg.destId = j.value("destId", std::int64_t{0});
-    msg.ufrag = j.value("ufrag", std::string{});
-    msg.password = j.value("password", std::string{});
+    try {
+      CandidatesMessage msg;
+      msg.srcId = j.value("srcId", std::int64_t{0});
+      msg.destId = j.value("destId", std::int64_t{0});
+      msg.ufrag = j.value("ufrag", std::string{});
+      msg.password = j.value("password", std::string{});
 
-    if (j.contains("candidates") && j["candidates"].is_array()) {
-      for (const auto& item : j["candidates"]) {
-        if (!item.is_object()) {
-          continue;
-        }
-        Candidate c;
-        c.foundation = item.value("foundation", std::string{});
-        c.protocol = item.value("protocol", std::string{"udp"});
-        c.priority = item.value("priority", std::int64_t{0});
-        c.ip = item.value("ip", std::string{});
-        c.port = item.value("port", 0);
-        c.type = item.value("type", std::string{});
-        c.generation = item.value("generation", 0);
-        c.id = item.value("id", std::string{});
-        if (item.contains("relAddr") && item["relAddr"].is_string()) {
-          const std::string addr = item["relAddr"].get<std::string>();
-          if (!addr.empty()) {
-            c.relAddr = addr;
+      if (j.contains("candidates") && j["candidates"].is_array()) {
+        for (const auto& item : j["candidates"]) {
+          if (!item.is_object()) {
+            continue;
           }
+          Candidate c;
+          c.foundation = item.value("foundation", std::string{});
+          c.protocol = item.value("protocol", std::string{"udp"});
+          c.priority = item.value("priority", std::int64_t{0});
+          c.ip = item.value("ip", std::string{});
+          c.port = item.value("port", 0);
+          c.type = item.value("type", std::string{});
+          c.generation = item.value("generation", 0);
+          c.id = item.value("id", std::string{});
+          if (item.contains("relAddr") && item["relAddr"].is_string()) {
+            const std::string addr = item["relAddr"].get<std::string>();
+            if (!addr.empty()) {
+              c.relAddr = addr;
+            }
+          }
+          if (item.contains("relPort") && item["relPort"].is_number_integer()) {
+            c.relPort = item["relPort"].get<int>();
+          }
+          msg.candidates.push_back(std::move(c));
         }
-        if (item.contains("relPort") && item["relPort"].is_number_integer()) {
-          c.relPort = item["relPort"].get<int>();
-        }
-        msg.candidates.push_back(std::move(c));
       }
-    }
 
-    return msg;
+      return msg;
+    } catch (const nlohmann::json::exception&) {
+      return std::nullopt;
+    }
   }
 
   nlohmann::json SerializeCandidatesJson(const CandidatesMessage& msg)
@@ -370,22 +374,26 @@ namespace native_ice::netlink
       if (!entry.is_object()) {
         continue;
       }
-      const std::string username = entry.value("username", std::string{});
-      const std::string credential = entry.value("credential", std::string{});
+      try {
+        const std::string username = entry.value("username", std::string{});
+        const std::string credential = entry.value("credential", std::string{});
 
-      if (entry.contains("urls")) {
-        const auto& urls = entry["urls"];
-        if (urls.is_string()) {
-          ParseUrlIntoServer(urls.get<std::string>(), username, credential, result);
-        } else if (urls.is_array()) {
-          for (const auto& u : urls) {
-            if (u.is_string()) {
-              ParseUrlIntoServer(u.get<std::string>(), username, credential, result);
+        if (entry.contains("urls")) {
+          const auto& urls = entry["urls"];
+          if (urls.is_string()) {
+            ParseUrlIntoServer(urls.get<std::string>(), username, credential, result);
+          } else if (urls.is_array()) {
+            for (const auto& u : urls) {
+              if (u.is_string()) {
+                ParseUrlIntoServer(u.get<std::string>(), username, credential, result);
+              }
             }
           }
+        } else if (entry.contains("url") && entry["url"].is_string()) {
+          ParseUrlIntoServer(entry["url"].get<std::string>(), username, credential, result);
         }
-      } else if (entry.contains("url") && entry["url"].is_string()) {
-        ParseUrlIntoServer(entry["url"].get<std::string>(), username, credential, result);
+      } catch (const nlohmann::json::exception&) {
+        continue;
       }
     }
 

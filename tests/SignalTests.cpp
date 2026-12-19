@@ -144,6 +144,23 @@ TEST(SignalTests, RejectsMalformedCandidatesAndSdpInputs)
 
   EXPECT_TRUE(ParseIceServersJson(nlohmann::json::object()).empty());
   EXPECT_TRUE(ParseIceServersJson(nlohmann::json::parse(R"([{"urls":["invalid://host"]}])")).empty());
+
+  // Malformed field types must not throw nlohmann::json::exception.
+  std::optional<CandidatesMessage> badMsg;
+  EXPECT_NO_THROW(
+    badMsg = ParseCandidatesJson(nlohmann::json::parse(
+      R"({"srcId":"x","destId":2,"ufrag":"u","password":"p","candidates":[{"ip":"1.2.3.4","port":"6112","type":"HOST_CANDIDATE"}]})"
+    ))
+  );
+  EXPECT_FALSE(badMsg.has_value());
+
+  std::vector<IceServerConfig> badServers;
+  EXPECT_NO_THROW(
+    badServers = ParseIceServersJson(nlohmann::json::parse(
+      R"([{"urls":"turn:turn.example.com:3478","username":123,"credential":["bad"]}])"
+    ))
+  );
+  EXPECT_TRUE(badServers.empty());
 }
 
 TEST(SignalTests, SelectIceEndpointsHandlesForceRelayAndTurnFallback)
