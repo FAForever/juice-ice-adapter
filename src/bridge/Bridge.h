@@ -28,6 +28,7 @@ namespace native_ice::bridge
     std::uint16_t gpgnetPort = 0;
     std::uint16_t lobbyPort = 0; // 0: pick OS ephemeral UDP port (fallback 20000..20999)
     bool forceRelay = false;
+    bool showVersion = false;
     int duplicateMs = -1; // -1: off (default), 0..500: resend UDP payload copy after N ms (auto-skipped on relay)
     std::string bindAddress;
     std::string gameAddress = "127.0.0.1";
@@ -92,10 +93,17 @@ namespace native_ice::bridge
     ~Logger();
 
     void Write(const std::string& line);
+    void SetMaxBytesForTesting(std::size_t maxBytes);
 
   private:
+    void OpenFile(const char* mode);
+    void RotateLocked();
+
     std::mutex mMutex;
+    std::string mPath;
     std::FILE* mFile = nullptr;
+    std::size_t mBytesWritten = 0;
+    std::size_t mMaxBytes = 10 * 1024 * 1024;
   };
 
   class Bridge
@@ -108,6 +116,7 @@ namespace native_ice::bridge
     int Run();
     void PollOnce();
     void RequestStop();
+    void SetExternalStopFlag(const std::atomic<bool>* flag);
     void RequestReconnect(std::int64_t remoteId);
     void SetSnapshotEnabled(bool enabled);
     void SetFastSnapshot(bool fast);
@@ -138,7 +147,7 @@ namespace native_ice::bridge
     void DrainReconnectRequests(std::chrono::steady_clock::time_point now);
     void UpdateSnapshot();
     void QueueRpcOutgoing();
-    void FlushTcp(SocketHandle& sock, std::vector<std::uint8_t>& outBuf);
+    void FlushTcp(SocketHandle& sock, std::vector<std::uint8_t>& outBuf, std::size_t& outPos);
 
     PeerSession* EnsurePeer(const std::string& login, std::int64_t remoteId, bool offerer);
     RpcCallbacks BuildRpcCallbacks();
@@ -158,8 +167,10 @@ namespace native_ice::bridge
     std::string mRpcIn;
     std::size_t mRpcInPos = 0;
     std::vector<std::uint8_t> mRpcOut;
+    std::size_t mRpcOutPos = 0;
     GpgDecoder mGpgIn;
     std::vector<std::uint8_t> mGpgOut;
+    std::size_t mGpgOutPos = 0;
 
     RpcProtocol mRpc;
     RpcCallbacks mRpcCallbacks;
@@ -200,5 +211,6 @@ namespace native_ice::bridge
     std::vector<pollfd> mPollFds;
     std::vector<PollTag> mPollTags;
     std::atomic<bool> mQuit{false};
+    const std::atomic<bool>* mExternalStop = nullptr;
   };
 } // namespace native_ice::bridge

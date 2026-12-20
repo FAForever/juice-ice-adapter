@@ -51,6 +51,7 @@ reference.md#--no-tray
 reference.md#--rpc-port
 reference.md#--user-id
 reference.md#--user-name
+reference.md#--version
 reference.md#bridge
 reference.md#bridgeoptions
 reference.md#bridgesnapshot

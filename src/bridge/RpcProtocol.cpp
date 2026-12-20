@@ -10,7 +10,7 @@ namespace native_ice::bridge
     // decodes each byte as a Latin-1 char, so escape non-ASCII and braces in strings.
     std::string SerializeForJJsonPeer(const nlohmann::json& j)
     {
-      const std::string raw = j.dump(-1, ' ', true);
+      const std::string raw = j.dump(-1, ' ', true, nlohmann::json::error_handler_t::replace);
       std::string out;
       out.reserve(raw.size() + 1);
       bool inString = false;
@@ -197,7 +197,7 @@ namespace native_ice::bridge
         QueueResult(id, nullptr);
       } else if (method == "status") {
         const nlohmann::json result = cb.onStatus ? cb.onStatus() : nlohmann::json::object();
-        QueueResult(id, result.dump(-1, ' ', true));
+        QueueResult(id, result.dump(-1, ' ', true, nlohmann::json::error_handler_t::replace));
       } else if (method == "setKeepSessionOnGameExit") {
         if (params.size() < 1 || !params[0].is_number_integer()) {
           QueueError(id, -32602, "Invalid params for setKeepSessionOnGameExit");
@@ -261,7 +261,7 @@ namespace native_ice::bridge
   {
     const nlohmann::json payload = candidatesMsg.is_string()
       ? candidatesMsg
-      : nlohmann::json(candidatesMsg.dump(-1, ' ', true));
+      : nlohmann::json(candidatesMsg.dump(-1, ' ', true, nlohmann::json::error_handler_t::replace));
     Notify("onIceMsg", nlohmann::json::array({localId, remoteId, payload}));
   }
 

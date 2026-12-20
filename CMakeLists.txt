@@ -111,6 +111,8 @@ else()
   target_compile_options(native_ice_core PRIVATE -Wall -Wextra -Werror)
 endif()
 
+set(NATIVE_ICE_VERSION "dev" CACHE STRING "Version string printed by --version")
+
 # ---------------------------------------------------------------------------
 # Executable: juice-ice-adapter
 # ---------------------------------------------------------------------------
@@ -148,6 +150,8 @@ else()
       native_ice_core
   )
 endif()
+
+target_compile_definitions(juice-ice-adapter PRIVATE NATIVE_ICE_VERSION="${NATIVE_ICE_VERSION}")
 
 if(WIN32)
   target_compile_definitions(juice-ice-adapter PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)

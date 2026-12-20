@@ -1515,3 +1515,153 @@ TEST(BridgeIntegrationTests, BridgeSnapshotAndReconnectQueue)
   EXPECT_NE(contents.find("Peer 2002 restarting ICE (manual reconnect)"), std::string::npos);
   std::filesystem::remove(logPath);
 }
+
+TEST(BridgeIntegrationTests, GpgClientExceedingInputBufferLimitIsDisconnected)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  Logger log("");
+  BridgeOptions opts;
+  opts.id = 1;
+  opts.login = "GpgOverflow";
+  Bridge bridge(opts, log);
+  ASSERT_TRUE(bridge.Listen());
+
+  SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+  SocketHandle gpg = ConnectTcpLoopback(bridge.GpgnetPort());
+  ASSERT_NE(rpc, kInvalidSocket);
+  ASSERT_NE(gpg, kInvalidSocket);
+
+  for (int i = 0; i < 10; ++i) {
+    bridge.PollOnce();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  // Send a syntactically valid incomplete GPGNet frame whose buffered bytes exceed 8 MiB:
+  // cmdLen=4, argCount=3, two 3 MiB strings + 2.5 MiB of a third 3 MiB string.
+  auto appendU32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+    out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFF));
+  };
+  std::vector<std::uint8_t> payload;
+  appendU32(payload, 4);
+  payload.insert(payload.end(), {'T', 'e', 's', 't'});
+  appendU32(payload, 3);
+  payload.push_back(1);
+  appendU32(payload, 3 * 1024 * 1024);
+  payload.resize(payload.size() + 3 * 1024 * 1024, 'a');
+  payload.push_back(1);
+  appendU32(payload, 3 * 1024 * 1024);
+  payload.resize(payload.size() + 3 * 1024 * 1024, 'b');
+  payload.push_back(1);
+  appendU32(payload, 3 * 1024 * 1024);
+  payload.resize(payload.size() + 2560 * 1024, 'c');
+
+  std::size_t sent = 0;
+  const auto sendDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (sent < payload.size() && std::chrono::steady_clock::now() < sendDeadline) {
+    const int chunk = static_cast<int>(std::min<std::size_t>(65536, payload.size() - sent));
+    const int n = send(gpg, reinterpret_cast<const char*>(payload.data() + sent), chunk, 0);
+    if (n > 0) {
+      sent += static_cast<std::size_t>(n);
+    } else if (n == 0 || !IsWouldBlockError(LastSocketError())) {
+      break;
+    }
+    bridge.PollOnce();
+  }
+
+  std::string rpcBuf;
+  bool gotDisconnected = false;
+  const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < waitDeadline && !gotDisconnected) {
+    bridge.PollOnce();
+    char tmp[4096];
+    const int r = recv(rpc, tmp, sizeof(tmp), 0);
+    if (r > 0) {
+      rpcBuf.append(tmp, static_cast<std::size_t>(r));
+      if (rpcBuf.find("Disconnected") != std::string::npos) {
+        gotDisconnected = true;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  EXPECT_TRUE(gotDisconnected);
+
+  // Verify GpgDecoder::BufferedBytes() tracks unread bytes accurately.
+  GpgDecoder dec;
+  EXPECT_EQ(dec.BufferedBytes(), 0u);
+  const auto encoded = EncodeGpgMessage(GpgMessage{"Ping", {std::int32_t{7}}});
+  dec.Feed(encoded.data(), 4);
+  EXPECT_EQ(dec.BufferedBytes(), 4u);
+  GpgMessage out;
+  EXPECT_FALSE(dec.Pop(out));
+  EXPECT_EQ(dec.BufferedBytes(), 4u);
+  dec.Feed(encoded.data() + 4, encoded.size() - 4);
+  EXPECT_EQ(dec.BufferedBytes(), encoded.size());
+  ASSERT_TRUE(dec.Pop(out));
+  EXPECT_EQ(dec.BufferedBytes(), 0u);
+
+  CloseSocket(gpg);
+  CloseSocket(rpc);
+}
+
+TEST(BridgeIntegrationTests, LoggerSupportsUtf8PathAndRotatesKeepingLogSuffix)
+{
+  const auto stamp = std::to_string(
+    std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()
+    ).count()
+  );
+  const auto dir = std::filesystem::temp_directory_path() / ("juice_log_test_" + stamp);
+  std::filesystem::create_directories(dir);
+  // UTF-8 Cyrillic filename to verify Windows _wfopen support.
+  const std::u8string utf8Name = u8"juice_\u0442\u0435\u0441\u0442.log";
+  const auto logPath = dir / std::filesystem::path(utf8Name);
+  const auto rotatedPath = dir / std::filesystem::path(u8"juice_\u0442\u0435\u0441\u0442.1.log");
+
+  const std::u8string u8Full = logPath.u8string();
+  const std::string logPathUtf8(reinterpret_cast<const char*>(u8Full.data()), u8Full.size());
+  {
+    Logger log(logPathUtf8);
+    log.SetMaxBytesForTesting(128);
+    for (int i = 0; i < 6; ++i) {
+      log.Write("rotation-line-" + std::to_string(i) + "-padding-0123456789abcdef");
+    }
+  }
+
+  EXPECT_TRUE(std::filesystem::exists(logPath));
+  EXPECT_TRUE(std::filesystem::exists(rotatedPath));
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(BridgeIntegrationTests, BridgeRunStopsOnExternalStopFlag)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  Logger log("");
+  BridgeOptions opts;
+  opts.id = 1;
+  opts.login = "ExtStop";
+  Bridge bridge(opts, log);
+
+  std::atomic<bool> stopFlag{false};
+  bridge.SetExternalStopFlag(&stopFlag);
+
+  std::thread stopper([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    stopFlag.store(true, std::memory_order_relaxed);
+  });
+
+  const auto start = std::chrono::steady_clock::now();
+  const int rc = bridge.Run();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  stopper.join();
+
+  EXPECT_EQ(rc, 0);
+  EXPECT_LT(elapsed, std::chrono::seconds(2));
+}

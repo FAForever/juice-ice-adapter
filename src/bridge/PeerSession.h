@@ -52,6 +52,7 @@ namespace native_ice::bridge
     PeerSession& operator=(const PeerSession&) = delete;
 
     bool Start(const std::vector<netlink::IceServerConfig>& servers);
+    void UpdateIceServers(const std::vector<netlink::IceServerConfig>& servers);
     void OnRemoteIceMsg(const netlink::CandidatesMessage& msg);
     void Tick(std::chrono::steady_clock::time_point now);
     void PollUdpToIce();
@@ -145,6 +146,7 @@ namespace native_ice::bridge
       std::vector<std::uint8_t> pkt;
     };
     static constexpr std::size_t kMaxPendingOutbound = 32;
+    static constexpr std::size_t kMaxQueuedPacketBytes = 2048;
     static constexpr std::chrono::milliseconds kPendingOutboundTtl{500};
     std::array<PendingOutbound, kMaxPendingOutbound> mPendingOutbound;
     std::size_t mOutboundHead = 0;

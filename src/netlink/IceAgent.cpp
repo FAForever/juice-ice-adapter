@@ -383,7 +383,11 @@ namespace native_ice::netlink
     std::vector<juice_turn_server_t> turnServers;
     turnServers.reserve(selected.turnServers.size());
     for (const auto& s : selected.turnServers) {
-      resolvedTurnHosts.push_back(ResolveHostCached(s.turnHost));
+      std::string resolved = ResolveHostCached(s.turnHost);
+      if (resolved.empty()) {
+        continue;
+      }
+      resolvedTurnHosts.push_back(std::move(resolved));
       juice_turn_server_t ts{};
       ts.host = resolvedTurnHosts.back().c_str();
       ts.port = s.turnPort;

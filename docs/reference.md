@@ -150,6 +150,14 @@ Delays the initial window show by `ms` milliseconds (`0`–`60000`, default `0`)
 
 Disables the Windows system tray icon. Without [`--info-window`](#--info-window) or [`--debug-window`](#--debug-window), runs completely headless; combined with them, shows the diagnostics window without a tray icon. See [Bridge](learn.md#bridge).
 
+### --version
+
+```text
+--version
+```
+
+Prints `juice-ice-adapter <version>` (from CMake `NATIVE_ICE_VERSION`, default `dev`; alias `-V`) to `stdout` and exits `0`. Does not change the JSON-RPC [`status`](#status) `"version"` field. See [Bridge](learn.md#bridge).
+
 ## JSON-RPC methods
 
 Handled by [`RpcProtocol::HandleLine`](#rpcprotocol) over [JSON-RPC](learn.md#json-rpc). Requests return `{"jsonrpc":"2.0","id":<id>,"result":...}` or `"error"`.
@@ -308,6 +316,7 @@ namespace native_ice::bridge {
     std::uint16_t gpgnetPort = 0;
     std::uint16_t lobbyPort = 0;
     bool forceRelay = false;
+    bool showVersion = false;
     int duplicateMs = -1;
     std::string bindAddress;
     std::string gameAddress = "127.0.0.1";
@@ -418,6 +427,7 @@ namespace native_ice::bridge {
     int Run();
     void PollOnce();
     void RequestStop();
+    void SetExternalStopFlag(const std::atomic<bool>* flag);
     void RequestReconnect(std::int64_t remoteId);
     void SetSnapshotEnabled(bool enabled);
     void SetFastSnapshot(bool fast);
@@ -505,11 +515,12 @@ namespace native_ice::bridge {
   public:
     void Feed(const std::uint8_t* data, std::size_t size);
     bool Pop(GpgMessage& out, bool* invalid = nullptr);
+    std::size_t BufferedBytes() const;
   };
 }
 ```
 
-Incremental binary [GPGNet](learn.md#gpgnet) decoder. Sets `*invalid = true` and clears internal storage if a frame exceeds length limits (`4096` for command, `65536` for strings).
+Incremental binary [GPGNet](learn.md#gpgnet) decoder. Sets `*invalid = true` and clears internal storage if a frame exceeds length limits (`1024` for command, `4096` arguments, `1 MiB` for strings, `4 MiB` total frame). `BufferedBytes()` reports unread bytes currently buffered. See [GPGNet](learn.md#gpgnet).
 
 ### EncodeGpgMessage
 
@@ -557,6 +568,7 @@ namespace native_ice::bridge {
     );
     ~PeerSession();
     bool Start(const std::vector<netlink::IceServerConfig>& servers);
+    void UpdateIceServers(const std::vector<netlink::IceServerConfig>& servers);
     void OnRemoteIceMsg(const netlink::CandidatesMessage& msg);
     void Tick(std::chrono::steady_clock::time_point now);
     void PollUdpToIce();
@@ -758,7 +770,7 @@ namespace native_ice::netlink {
 }
 ```
 
-Parses a JSON payload into [`CandidatesMessage`](#candidatesmessage), returning `std::nullopt` on invalid structure. See [Signalling](learn.md#signalling).
+Parses a JSON payload into [`CandidatesMessage`](#candidatesmessage), returning `std::nullopt` on invalid structure or invalid/empty ICE credentials (`ufrag`/`password`). Drops invalid candidates (bad ports, control chars, or whitespace) and caps candidate count at `256`. See [Signalling](learn.md#signalling).
 
 ### SerializeCandidatesJson
 
@@ -778,7 +790,7 @@ namespace native_ice::netlink {
 }
 ```
 
-Formats a [`CandidatesMessage`](#candidatesmessage) into an SDP string for [`IceAgent::SetRemoteDescription`](#iceagent). Drops non-`relay` candidates when `forceRelay` is `true`. See [Signalling](learn.md#signalling).
+Formats a [`CandidatesMessage`](#candidatesmessage) into an SDP string for [`IceAgent::SetRemoteDescription`](#iceagent). Returns an empty string if `ufrag`/`password` contain invalid characters, drops invalid candidates (bad ports, control chars, or whitespace), caps output at `256` candidates, and drops non-`relay` candidates when `forceRelay` is `true`. See [Signalling](learn.md#signalling).
 
 ### ParseLocalSdp
 
@@ -803,7 +815,7 @@ namespace native_ice::netlink {
 }
 ```
 
-Parses STUN/TURN URLs and credentials from a JSON array into [`IceServerConfig`](#iceserverconfig) records. See [Signalling](learn.md#signalling).
+Parses STUN/TURN URLs and credentials from a JSON array into [`IceServerConfig`](#iceserverconfig) records. Skips unsupported `turns:`, `stuns:`, and non-UDP `?transport=` URLs (e.g. `transport=tcp`). See [Signalling](learn.md#signalling).
 
 
 ## Java ICE Adapter compatibility

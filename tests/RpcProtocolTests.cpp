@@ -284,3 +284,34 @@ TEST(RpcProtocolTests, SetKeepSessionOnGameExitAndPeerPorts)
   EXPECT_EQ(r4["result"]["lobbyPort"], 20500);
   EXPECT_EQ(r4["result"]["peers"]["42"], 20501);
 }
+
+TEST(RpcProtocolTests, ReplacesInvalidUtf8InsteadOfThrowing)
+{
+  RpcProtocol rpc;
+  rpc.OnClientConnected();
+
+  const std::string badText = "\xC3\xA9\xFF\xFE";
+  const std::string badUfrag = "u\x80";
+  RpcCallbacks cb;
+  cb.onStatus = [&]() {
+    return nlohmann::json{{"note", badText}};
+  };
+
+  EXPECT_NO_THROW(rpc.NotifyGpgNetMessageReceived("Chat", nlohmann::json::array({badText})));
+  EXPECT_NO_THROW(rpc.HandleLine(R"({"jsonrpc":"2.0","id":1,"method":"status"})", cb));
+  EXPECT_NO_THROW(rpc.NotifyIceMsg(1, 2, nlohmann::json{{"ufrag", badUfrag}}));
+
+  const auto out = rpc.DrainOutgoing();
+  ASSERT_EQ(out.size(), 3u);
+
+  const auto chat = nlohmann::json::parse(out[0]);
+  EXPECT_NE(chat["params"][1][0].get<std::string>().find("\xEF\xBF\xBD"), std::string::npos);
+
+  const auto statusResp = nlohmann::json::parse(out[1]);
+  const auto statusObj = nlohmann::json::parse(statusResp["result"].get<std::string>());
+  EXPECT_NE(statusObj["note"].get<std::string>().find("\xEF\xBF\xBD"), std::string::npos);
+
+  const auto ice = nlohmann::json::parse(out[2]);
+  const auto iceObj = nlohmann::json::parse(ice["params"][2].get<std::string>());
+  EXPECT_NE(iceObj["ufrag"].get<std::string>().find("\xEF\xBF\xBD"), std::string::npos);
+}
