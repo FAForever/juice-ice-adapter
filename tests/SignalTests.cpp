@@ -125,8 +125,8 @@ TEST(SignalTests, ParsesBracketedIpv6IceServerWithPort)
 
 TEST(SignalTests, RejectsMalformedCandidatesAndSdpInputs)
 {
-  EXPECT_FALSE(ParseCandidatesJson("{not-json").has_value());
-  EXPECT_FALSE(ParseCandidatesJson(R"({"srcId":1,"destId":2})").has_value());
+  EXPECT_FALSE(ParseCandidatesJson(nlohmann::json("{not-json")).has_value());
+  EXPECT_FALSE(ParseCandidatesJson(nlohmann::json::parse(R"({"srcId":1,"destId":2})")).has_value());
   EXPECT_FALSE(ParseLocalSdp(1, 2, "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n", false).has_value());
 
   const std::string badCandSdp =
@@ -213,4 +213,118 @@ TEST(SignalTests, SelectIceEndpointsHandlesForceRelayAndTurnFallback)
     EXPECT_EQ(sel.stunHost, "stun1.example.com");
     EXPECT_TRUE(sel.turnServers.empty());
   }
+}
+
+TEST(SignalTests, SanitizesAndValidatesRemoteCandidatesAndSdp)
+{
+  // Reject empty ufrag or password
+  EXPECT_FALSE(ParseCandidatesJson(nlohmann::json::parse(
+    R"({"srcId":1,"destId":2,"ufrag":"","password":"p","candidates":[]})"
+  )).has_value());
+  EXPECT_FALSE(ParseCandidatesJson(nlohmann::json::parse(
+    R"({"srcId":1,"destId":2,"ufrag":"u","password":"","candidates":[]})"
+  )).has_value());
+
+  // Reject CRLF/control chars/whitespace in ufrag or password
+  EXPECT_FALSE(ParseCandidatesJson(nlohmann::json::parse(
+    R"({"srcId":1,"destId":2,"ufrag":"u1\r\na=candidate:evil","password":"p","candidates":[]})"
+  )).has_value());
+  EXPECT_FALSE(ParseCandidatesJson(nlohmann::json::parse(
+    R"({"srcId":1,"destId":2,"ufrag":"u1","password":"p 1","candidates":[]})"
+  )).has_value());
+
+  // Valid base64/ICE token characters (+ / = - _) must be preserved
+  const auto validTokens = ParseCandidatesJson(nlohmann::json::parse(
+    R"({"srcId":1,"destId":2,"ufrag":"ab+cd/ef=","password":"gh-ij_kl+mn/op=","candidates":[
+      {"foundation":"1","protocol":"udp","priority":100,"ip":"192.0.2.1","port":50000,"type":"RELAYED_CANDIDATE","relAddr":"0.0.0.0","relPort":0}
+    ]})"
+  ));
+  ASSERT_TRUE(validTokens.has_value());
+  EXPECT_EQ(validTokens->ufrag, "ab+cd/ef=");
+  EXPECT_EQ(validTokens->password, "gh-ij_kl+mn/op=");
+  ASSERT_EQ(validTokens->candidates.size(), 1u);
+  EXPECT_EQ(validTokens->candidates[0].relAddr, "0.0.0.0");
+  EXPECT_EQ(validTokens->candidates[0].relPort, 0);
+
+  // Invalid candidate ports (0, 70000) and CRLF/whitespace tokens must be dropped
+  const auto filtered = ParseCandidatesJson(nlohmann::json::parse(
+    R"({"srcId":1,"destId":2,"ufrag":"u1","password":"p1","candidates":[
+      {"foundation":"1","protocol":"udp","priority":1,"ip":"1.2.3.4","port":0,"type":"HOST_CANDIDATE"},
+      {"foundation":"2","protocol":"udp","priority":1,"ip":"1.2.3.4","port":70000,"type":"HOST_CANDIDATE"},
+      {"foundation":"3\r\nbad","protocol":"udp","priority":1,"ip":"1.2.3.4","port":5000,"type":"HOST_CANDIDATE"},
+      {"foundation":"4","protocol":"udp","priority":1,"ip":"1.2.3.4 5","port":5000,"type":"HOST_CANDIDATE"},
+      {"foundation":"5","protocol":"udp","priority":1,"ip":"1.2.3.4","port":5001,"type":"HOST_CANDIDATE","relAddr":"1.2.3.4\nbad","relPort":5002},
+      {"foundation":"6","protocol":"udp","priority":1,"ip":"1.2.3.4","port":5003,"type":"HOST_CANDIDATE"}
+    ]})"
+  ));
+  ASSERT_TRUE(filtered.has_value());
+  ASSERT_EQ(filtered->candidates.size(), 1u);
+  EXPECT_EQ(filtered->candidates[0].foundation, "6");
+
+  // Cap candidates at 256
+  nlohmann::json many = nlohmann::json::array();
+  for (int i = 0; i < 300; ++i) {
+    many.push_back({
+      {"foundation", std::to_string(i)},
+      {"protocol", "udp"},
+      {"priority", i},
+      {"ip", "1.2.3.4"},
+      {"port", 10000 + i},
+      {"type", "HOST_CANDIDATE"}
+    });
+  }
+  const auto capped = ParseCandidatesJson(nlohmann::json{
+    {"srcId", 1}, {"destId", 2}, {"ufrag", "u"}, {"password", "p"}, {"candidates", many}
+  });
+  ASSERT_TRUE(capped.has_value());
+  EXPECT_LE(capped->candidates.size(), 256u);
+
+  // BuildRemoteSdp must reject dirty ufrag/password and skip bad candidates from direct callers
+  CandidatesMessage dirtyCreds;
+  dirtyCreds.ufrag = "u1\r\na=injected:1";
+  dirtyCreds.password = "p1\np2";
+  EXPECT_TRUE(BuildRemoteSdp(dirtyCreds, false).empty());
+
+  CandidatesMessage dirtyCandMsg;
+  dirtyCandMsg.ufrag = "u1";
+  dirtyCandMsg.password = "p1";
+  Candidate badCand;
+  badCand.foundation = "1";
+  badCand.protocol = "udp";
+  badCand.ip = "1.2.3.4\r\na=evil";
+  badCand.port = 5000;
+  badCand.type = "HOST_CANDIDATE";
+  Candidate goodCand;
+  goodCand.foundation = "2";
+  goodCand.protocol = "udp";
+  goodCand.ip = "1.2.3.5";
+  goodCand.port = 5001;
+  goodCand.type = "HOST_CANDIDATE";
+  dirtyCandMsg.candidates = {badCand, goodCand};
+  const std::string sdp = BuildRemoteSdp(dirtyCandMsg, false);
+  EXPECT_EQ(sdp.find("evil"), std::string::npos);
+  EXPECT_NE(sdp.find("1.2.3.5 5001 typ host"), std::string::npos);
+}
+
+TEST(SignalTests, SkipsUnsupportedTlsAndTcpIceServerUrls)
+{
+  const auto j = nlohmann::json::parse(R"([
+    {"urls": [
+      "turns:turn-tls.example.com:5349",
+      "stuns:stun-tls.example.com:5349",
+      "turn:turn-tcp.example.com:3478?transport=tcp",
+      "TURN:TURN-TCP-UPPER.EXAMPLE.COM:3478?TRANSPORT=TCP",
+      "stun:stun-ok.example.com:3478",
+      "turn:turn-ok.example.com:3478",
+      "turn:turn-udp.example.com:3479?transport=udp"
+    ], "username": "u", "credential": "p"}
+  ])");
+  const auto servers = ParseIceServersJson(j);
+  ASSERT_EQ(servers.size(), 3u);
+  EXPECT_EQ(servers[0].stunHost, "stun-ok.example.com");
+  EXPECT_EQ(servers[0].stunPort, 3478);
+  EXPECT_EQ(servers[1].turnHost, "turn-ok.example.com");
+  EXPECT_EQ(servers[1].turnPort, 3478);
+  EXPECT_EQ(servers[2].turnHost, "turn-udp.example.com");
+  EXPECT_EQ(servers[2].turnPort, 3479);
 }

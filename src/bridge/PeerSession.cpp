@@ -86,6 +86,11 @@ namespace native_ice::bridge
     return CreateAndStartAgent(now);
   }
 
+  void PeerSession::UpdateIceServers(const std::vector<netlink::IceServerConfig>& servers)
+  {
+    mServers = servers;
+  }
+
   std::shared_ptr<netlink::IceAgent> PeerSession::GetAgent() const
   {
     std::lock_guard lock(mAgentMutex);
@@ -243,8 +248,9 @@ namespace native_ice::bridge
       return;
     }
     const std::string sdp = netlink::BuildRemoteSdp(msg, mForceRelay);
-    if (!agent->SetRemoteDescription(sdp)) {
+    if (sdp.empty() || !agent->SetRemoteDescription(sdp)) {
       Log("Peer " + std::to_string(mRemoteId) + " SetRemoteDescription failed");
+      return;
     }
     agent->SetRemoteGatheringDone();
   }
@@ -292,7 +298,9 @@ namespace native_ice::bridge
     }
     const auto agent = GetAgent();
     const auto now = std::chrono::steady_clock::now();
-    while (true) {
+    constexpr int kMaxPacketsPerPoll = 128;
+    int processed = 0;
+    while (processed < kMaxPacketsPerPoll) {
       sockaddr_in from{};
       socklen_t fromLen = sizeof(from);
       const int n = recvfrom(
@@ -314,7 +322,15 @@ namespace native_ice::bridge
         Log("Peer " + std::to_string(mRemoteId) + " UDP recvfrom failed, err=" + std::to_string(err));
         break;
       }
+      ++processed;
       if (n > 0) {
+        if (mGameDest.sin_addr.s_addr != htonl(INADDR_ANY) &&
+            fromLen >= sizeof(sockaddr_in) &&
+            from.sin_family == AF_INET &&
+            from.sin_addr.s_addr != mGameDest.sin_addr.s_addr)
+        {
+          continue;
+        }
         const std::size_t pktSize = static_cast<std::size_t>(n) + 1;
         if (mConnected && agent && mOutboundCount > 0) {
           FlushPendingOutbound(now);
@@ -326,7 +342,7 @@ namespace native_ice::bridge
         if (sent && mDuplicateMs >= 0 && mConnected && !mUsingRelay) {
           if (mDuplicateMs == 0) {
             agent->Send(mRecvBuf.data(), pktSize);
-          } else if (mDupCount < kMaxPendingDuplicates) {
+          } else if (pktSize <= kMaxQueuedPacketBytes && mDupCount < kMaxPendingDuplicates) {
             auto& slot = mPendingDuplicates[mDupTail];
             slot.sendAt = now + std::chrono::milliseconds(mDuplicateMs);
             slot.pkt.assign(mRecvBuf.data(), mRecvBuf.data() + pktSize);
@@ -335,6 +351,9 @@ namespace native_ice::bridge
           }
         }
       }
+    }
+    if (processed == kMaxPacketsPerPoll && mCallbacks.onWakeup) {
+      mCallbacks.onWakeup();
     }
   }
 
@@ -434,6 +453,15 @@ namespace native_ice::bridge
           mCallbacks.onLocalCandidates(*msg);
         }
       }
+      if (mOfferer && !mHasLocalOffer) {
+        Log("Peer " + std::to_string(mRemoteId) + " empty/invalid local offer after gathering, retrying in 5s");
+        ResetAgentAndPendingState(true);
+        mAwaitingRestartAnswer = false;
+        mDeferredRemoteMsg.reset();
+        mState = netlink::IceState::New;
+        mOfferCooldownUntil = now + kReofferPause;
+        return;
+      }
     }
 
     if (mOfferer && !mConnected && mHasLocalOffer && mDeferredRemoteMsg.has_value() &&
@@ -441,13 +469,13 @@ namespace native_ice::bridge
     {
       auto deferred = std::move(*mDeferredRemoteMsg);
       mDeferredRemoteMsg.reset();
-      mAwaitingRestartAnswer = false;
       if (const auto agent = GetAgent()) {
         const std::string sdp = netlink::BuildRemoteSdp(deferred, mForceRelay);
-        if (!agent->SetRemoteDescription(sdp)) {
+        if (sdp.empty() || !agent->SetRemoteDescription(sdp)) {
           Log("Peer " + std::to_string(mRemoteId) + " SetRemoteDescription failed");
+        } else {
+          agent->SetRemoteGatheringDone();
         }
-        agent->SetRemoteGatheringDone();
       }
     }
 
@@ -548,7 +576,7 @@ namespace native_ice::bridge
     std::size_t size
   )
   {
-    if (data == nullptr || size == 0) {
+    if (data == nullptr || size == 0 || size > kMaxQueuedPacketBytes) {
       return;
     }
     if (mOutboundCount == kMaxPendingOutbound) {

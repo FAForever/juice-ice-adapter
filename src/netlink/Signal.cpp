@@ -87,6 +87,65 @@ namespace native_ice::netlink
       return c.type == "RELAYED_CANDIDATE" || ToLowerAscii(c.type) == "relay";
     }
 
+    constexpr std::size_t kMaxRemoteCandidates = 256;
+
+    bool IsValidSdpToken(std::string_view s)
+    {
+      if (s.empty()) {
+        return false;
+      }
+      for (const char ch : s) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (uc < 0x21 || uc > 0x7E) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    bool IsValidRemoteCandidate(const Candidate& c)
+    {
+      if (c.port < 1 || c.port > 65535 || c.relPort < 0 || c.relPort > 65535) {
+        return false;
+      }
+      if (!IsValidSdpToken(c.ip) || !IsValidSdpToken(c.type)) {
+        return false;
+      }
+      if (!c.foundation.empty() && !IsValidSdpToken(c.foundation)) {
+        return false;
+      }
+      if (!c.protocol.empty() && !IsValidSdpToken(c.protocol)) {
+        return false;
+      }
+      if (c.relAddr.has_value() && !c.relAddr->empty() && !IsValidSdpToken(*c.relAddr)) {
+        return false;
+      }
+      return true;
+    }
+
+    bool HasUnsupportedTransportQuery(std::string_view query)
+    {
+      while (!query.empty()) {
+        const std::size_t amp = query.find('&');
+        const std::string_view part = (amp == std::string_view::npos) ? query : query.substr(0, amp);
+        if (amp == std::string_view::npos) {
+          query = {};
+        } else {
+          query.remove_prefix(amp + 1);
+        }
+        const std::size_t eq = part.find('=');
+        if (eq == std::string_view::npos) {
+          continue;
+        }
+        const std::string_view key = part.substr(0, eq);
+        const std::string_view val = part.substr(eq + 1);
+        if (EqualsIgnoreCaseAscii(key, "transport") && !EqualsIgnoreCaseAscii(val, "udp")) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     void ParseUrlIntoServer(
       const std::string& rawUrl,
       const std::string& username,
@@ -99,17 +158,23 @@ namespace native_ice::netlink
         return;
       }
       const std::string scheme = ToLowerAscii(rawUrl.substr(0, colonPos));
+      if (scheme != "stun" && scheme != "turn") {
+        return;
+      }
       std::string rest = rawUrl.substr(colonPos + 1);
       if (rest.rfind("//", 0) == 0) {
         rest = rest.substr(2);
       }
       const auto queryPos = rest.find('?');
       if (queryPos != std::string::npos) {
+        if (HasUnsupportedTransportQuery(std::string_view(rest).substr(queryPos + 1))) {
+          return;
+        }
         rest = rest.substr(0, queryPos);
       }
 
       std::string host = rest;
-      std::uint16_t port = (scheme == "turns" || scheme == "stuns") ? 5349 : 3478;
+      std::uint16_t port = 3478;
 
       auto parsePortStr = [&](const std::string& portStr) {
         int parsedPort = 0;
@@ -139,11 +204,11 @@ namespace native_ice::netlink
       }
 
       IceServerConfig cfg;
-      if (scheme == "stun" || scheme == "stuns") {
+      if (scheme == "stun") {
         cfg.stunHost = std::move(host);
         cfg.stunPort = port;
         out.push_back(std::move(cfg));
-      } else if (scheme == "turn" || scheme == "turns") {
+      } else if (scheme == "turn") {
         cfg.turnHost = std::move(host);
         cfg.turnPort = port;
         cfg.turnUsername = username;
@@ -166,8 +231,15 @@ namespace native_ice::netlink
       msg.ufrag = j.value("ufrag", std::string{});
       msg.password = j.value("password", std::string{});
 
+      if (!IsValidSdpToken(msg.ufrag) || !IsValidSdpToken(msg.password)) {
+        return std::nullopt;
+      }
+
       if (j.contains("candidates") && j["candidates"].is_array()) {
         for (const auto& item : j["candidates"]) {
+          if (msg.candidates.size() >= kMaxRemoteCandidates) {
+            break;
+          }
           if (!item.is_object()) {
             continue;
           }
@@ -188,6 +260,9 @@ namespace native_ice::netlink
           }
           if (item.contains("relPort") && item["relPort"].is_number_integer()) {
             c.relPort = item["relPort"].get<int>();
+          }
+          if (!IsValidRemoteCandidate(c)) {
+            continue;
           }
           msg.candidates.push_back(std::move(c));
         }
@@ -233,12 +308,23 @@ namespace native_ice::netlink
 
   std::string BuildRemoteSdp(const CandidatesMessage& msg, bool forceRelay)
   {
+    if (!IsValidSdpToken(msg.ufrag) || !IsValidSdpToken(msg.password)) {
+      return {};
+    }
+
     std::ostringstream oss;
     oss << "a=ice-ufrag:" << msg.ufrag << "\r\n";
     oss << "a=ice-pwd:" << msg.password << "\r\n";
 
+    std::size_t emitted = 0;
     for (const auto& c : msg.candidates) {
+      if (emitted >= kMaxRemoteCandidates) {
+        break;
+      }
       if (forceRelay && !IsRelayed(c)) {
+        continue;
+      }
+      if (!IsValidRemoteCandidate(c)) {
         continue;
       }
       const std::string sdpType = FafTypeToSdpType(c.type);
@@ -256,6 +342,7 @@ namespace native_ice::netlink
         oss << " raddr " << *c.relAddr << " rport " << c.relPort;
       }
       oss << "\r\n";
+      ++emitted;
     }
 
     return oss.str();

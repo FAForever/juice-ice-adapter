@@ -42,13 +42,18 @@ jobs:
           cache: false
 
       - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: cmake --preset ${{ matrix.preset }} -DNATIVE_ICE_VERSION=${{ env.RELEASE_TAG }}
 
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }}
 
       - name: Test
         run: ctest --test-dir ${{ matrix.build_dir }} ${{ matrix.extra_ctest_args }} --output-on-failure
+
+      - name: Check docs
+        run: python scripts/check-docs.py
 
       - name: E2E tests
         env:

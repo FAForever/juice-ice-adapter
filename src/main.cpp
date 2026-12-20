@@ -1,12 +1,42 @@
 #include "bridge/Bridge.h"
 
+#include <atomic>
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
+
+#ifndef NATIVE_ICE_VERSION
+#define NATIVE_ICE_VERSION "dev"
+#endif
+
+namespace
+{
+  std::atomic<bool> gStopRequested{false};
+  static_assert(std::atomic<bool>::is_always_lock_free);
+
+#ifdef _WIN32
+  BOOL WINAPI ConsoleCtrlHandler(DWORD /*ctrlType*/)
+  {
+    gStopRequested.store(true, std::memory_order_relaxed);
+    return TRUE;
+  }
+#else
+  void PosixSignalHandler(int /*sig*/)
+  {
+    gStopRequested.store(true, std::memory_order_relaxed);
+  }
+#endif
+} // namespace
 
 int main(int argc, char** argv)
 {
   using namespace native_ice::bridge;
 
   BridgeOptions options = ParseBridgeArgs(argc, argv);
+  if (options.showVersion) {
+    std::printf("juice-ice-adapter %s\n", NATIVE_ICE_VERSION);
+    return 0;
+  }
 
   if (options.logPath.empty()) {
     if (const char* dir = std::getenv("LOG_DIR"); dir != nullptr && *dir != '\0') {
@@ -39,6 +69,14 @@ int main(int argc, char** argv)
     return 2;
   }
 
+#ifdef _WIN32
+  SetConsoleCtrlHandler(&ConsoleCtrlHandler, TRUE);
+#else
+  std::signal(SIGINT, &PosixSignalHandler);
+  std::signal(SIGTERM, &PosixSignalHandler);
+#endif
+
   Bridge bridge(options, log);
+  bridge.SetExternalStopFlag(&gStopRequested);
   return bridge.Run();
 }
