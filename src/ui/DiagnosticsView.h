@@ -15,7 +15,28 @@ namespace native_ice::ui
     Error = 2
   };
 
+  enum class PeerColumn
+  {
+    Id = 0,
+    Login,
+    Role,
+    State,
+    Conn,
+    Path,
+    Rtt,
+    Age,
+    LocalCand,
+    RemoteCand,
+    UdpPort,
+    Tx,
+    Rx,
+    Drops,
+    Restarts,
+    Count
+  };
+
   PeerSeverity ClassifyPeerSeverity(const bridge::PeerSnapshot& peer);
+  PeerSeverity ClassifyCellSeverity(const bridge::PeerSnapshot& peer, PeerColumn col);
   void SortPeers(std::vector<bridge::PeerSnapshot>& peers);
 
   std::string FormatBytes(std::uint64_t bytes);
@@ -26,7 +47,11 @@ namespace native_ice::ui
   std::string FormatRestarts(const bridge::PeerSnapshot& peer);
   std::string FormatDrops(const bridge::PeerSnapshot& peer);
   std::string FormatDuplicateStatus(const bridge::BridgeSnapshot& snap);
+  std::string FormatPeerTooltip(const bridge::PeerSnapshot& peer);
   std::string FormatWindowTitle(const bridge::BridgeSnapshot& snap);
   std::string FormatTrayTooltip(const bridge::BridgeSnapshot& snap);
-  std::string FormatHeaderText(const bridge::BridgeSnapshot& snap);
+  std::string FormatHeaderText(
+    const bridge::BridgeSnapshot& snap,
+    const std::string& updatedTime = {}
+  );
 } // namespace native_ice::ui

@@ -55,6 +55,19 @@ TEST(DiagnosticsViewTests, ClassifiesAndSortsPeersBySeverityThenId)
   EXPECT_EQ(peers[2].remoteId, 3);
   EXPECT_EQ(peers[3].remoteId, 5);
   EXPECT_EQ(peers[4].remoteId, 10);
+
+  PeerSnapshot dropPeer = okDirect;
+  dropPeer.outboundDropped = 2;
+  EXPECT_EQ(ClassifyPeerSeverity(dropPeer), PeerSeverity::Warning);
+  EXPECT_EQ(ClassifyCellSeverity(dropPeer, PeerColumn::Drops), PeerSeverity::Warning);
+  EXPECT_EQ(ClassifyCellSeverity(dropPeer, PeerColumn::Path), PeerSeverity::Normal);
+
+  dropPeer.restartCount = 1;
+  EXPECT_EQ(ClassifyCellSeverity(dropPeer, PeerColumn::Restarts), PeerSeverity::Warning);
+  EXPECT_EQ(ClassifyCellSeverity(relayPeer, PeerColumn::Path), PeerSeverity::Warning);
+  EXPECT_EQ(ClassifyCellSeverity(highRttPeer, PeerColumn::Rtt), PeerSeverity::Warning);
+  EXPECT_EQ(ClassifyCellSeverity(stalePeer, PeerColumn::Age), PeerSeverity::Error);
+  EXPECT_EQ(ClassifyCellSeverity(failedPeer, PeerColumn::State), PeerSeverity::Error);
 }
 
 TEST(DiagnosticsViewTests, FormatsRttAgeRestartsAndDrops)
@@ -84,6 +97,19 @@ TEST(DiagnosticsViewTests, FormatsRttAgeRestartsAndDrops)
   offerer.outboundDropped = 3;
   offerer.dupDropped = 1;
   EXPECT_EQ(FormatDrops(offerer), "3 / 1");
+
+  offerer.dupSent = 9;
+  offerer.localCandAddr = "1.2.3.4:1000";
+  offerer.localCandType = "srflx";
+  const std::string tip = FormatPeerTooltip(offerer);
+  EXPECT_NE(tip.find("Offerer"), std::string::npos);
+  EXPECT_NE(tip.find("1.2.3.4:1000 (srflx)"), std::string::npos);
+  EXPECT_NE(tip.find("Dup sent: 9"), std::string::npos);
+  EXPECT_NE(tip.find("Drops (out/dup): 3 / 1"), std::string::npos);
+  EXPECT_NE(tip.find("2 (echo timeout)"), std::string::npos);
+
+  const std::string ansTip = FormatPeerTooltip(answerer);
+  EXPECT_NE(ansTip.find("Answerer (waits for remote offer)"), std::string::npos);
 }
 
 TEST(DiagnosticsViewTests, FormatsWindowTitleHeaderTooltipAndDuplicateStatus)
@@ -128,6 +154,19 @@ TEST(DiagnosticsViewTests, FormatsWindowTitleHeaderTooltipAndDuplicateStatus)
   snap.peers[0].lastActivityAgeMs = 5000;
   EXPECT_EQ(FormatTrayTooltip(snap), "FAF ICE: Alice (1001) #987654 - 0/2 ok, 2 fail");
   snap.peers[0].lastActivityAgeMs = 100;
+
+  // All peers still connecting should say connecting, not 0/N ok.
+  BridgeSnapshot connectingSnap = snap;
+  connectingSnap.peers[0].connected = false;
+  connectingSnap.peers[0].state = IceState::Checking;
+  connectingSnap.peers[1].connected = false;
+  connectingSnap.peers[1].state = IceState::New;
+  EXPECT_EQ(FormatTrayTooltip(connectingSnap), "FAF ICE: Alice (1001) #987654 - 0/2 connecting");
+
+  // Header with updated timestamp + peer summary.
+  const std::string hdr = FormatHeaderText(snap, "12:34:56");
+  EXPECT_NE(hdr.find("Peers: 1/2 ok, 1 relay, 1 fail"), std::string::npos);
+  EXPECT_NE(hdr.find("Updated: 12:34:56"), std::string::npos);
 
   // Active duplicate status without forceRelay.
   snap.forceRelay = false;

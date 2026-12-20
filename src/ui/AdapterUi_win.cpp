@@ -9,8 +9,12 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <ctime>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -29,6 +33,7 @@ namespace native_ice::ui
     constexpr UINT_PTR kTimerTrayTip = 3;
     constexpr UINT kRefreshIntervalMs = 500;
     constexpr UINT kTrayTipIntervalMs = 1500;
+    constexpr auto kHintTtl = std::chrono::seconds(5);
 
     constexpr UINT kTrayIconId = 1;
 
@@ -40,10 +45,14 @@ namespace native_ice::ui
 
     constexpr UINT kMenuShowWindow = 2001;
     constexpr UINT kMenuOpenLog = 2002;
+    constexpr UINT kMenuShowLogFolder = 2003;
+    constexpr UINT kMenuReconnect = 2004;
 
     constexpr wchar_t kWindowClass[] = L"JuiceIceAdapterDebugWindow";
     constexpr wchar_t kDefaultWindowTitle[] = L"FAF ICE";
     constexpr wchar_t kDefaultTrayTooltip[] = L"FAF juice-ice-adapter";
+
+    constexpr std::size_t kColumnCount = static_cast<std::size_t>(PeerColumn::Count);
 
     std::wstring MultiByteToWide(const std::string& input, UINT codePage, DWORD flags)
     {
@@ -96,6 +105,60 @@ namespace native_ice::ui
       return Utf8ToWide(input);
     }
 
+    std::wstring ResolveFullPath(const std::wstring& path)
+    {
+      if (path.empty()) {
+        return {};
+      }
+      const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+      if (needed == 0) {
+        return path;
+      }
+      std::wstring full(static_cast<std::size_t>(needed), L'\0');
+      const DWORD written = GetFullPathNameW(path.c_str(), needed, full.data(), nullptr);
+      if (written == 0 || written >= needed) {
+        return path;
+      }
+      full.resize(static_cast<std::size_t>(written));
+      return full;
+    }
+
+    std::wstring ParentDir(const std::wstring& path)
+    {
+      const auto pos = path.find_last_of(L"\\/");
+      if (pos == std::wstring::npos) {
+        return {};
+      }
+      if (pos == 2 && path.size() >= 3 && path[1] == L':') {
+        return path.substr(0, 3);
+      }
+      return path.substr(0, pos);
+    }
+
+    std::string FormatCurrentTime()
+    {
+      const std::time_t tt = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+      std::tm tmBuf{};
+      localtime_s(&tmBuf, &tt);
+      char buf[16]{};
+      std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tmBuf.tm_hour, tmBuf.tm_min, tmBuf.tm_sec);
+      return buf;
+    }
+
+    bool ShouldUseCustomColors()
+    {
+      HIGHCONTRASTW hc{};
+      hc.cbSize = sizeof(hc);
+      if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+          (hc.dwFlags & HCF_HIGHCONTRASTON) != 0)
+      {
+        return false;
+      }
+      const COLORREF bg = GetSysColor(COLOR_WINDOW);
+      const int lum = (GetRValue(bg) * 299 + GetGValue(bg) * 587 + GetBValue(bg) * 114) / 1000;
+      return lum >= 128;
+    }
+
     int ScalePx(int px, UINT dpi)
     {
       return MulDiv(px, static_cast<int>(dpi == 0 ? 96u : dpi), 96);
@@ -122,23 +185,23 @@ namespace native_ice::ui
       int format;
     };
 
-    constexpr ColumnSpec kColumns[] = {
-      {L"ID", 70, LVCFMT_RIGHT},
-      {L"Login", 118, LVCFMT_LEFT},
-      {L"Role", 56, LVCFMT_CENTER},
-      {L"State", 82, LVCFMT_LEFT},
-      {L"Conn", 46, LVCFMT_CENTER},
-      {L"Path", 56, LVCFMT_CENTER},
-      {L"RTT", 72, LVCFMT_RIGHT},
-      {L"Age", 60, LVCFMT_RIGHT},
-      {L"Local Cand", 168, LVCFMT_LEFT},
-      {L"Remote Cand", 168, LVCFMT_LEFT},
-      {L"UDP", 58, LVCFMT_RIGHT},
-      {L"TX (pkts / bytes)", 114, LVCFMT_RIGHT},
-      {L"RX (pkts / bytes)", 114, LVCFMT_RIGHT},
-      {L"Restarts", 120, LVCFMT_LEFT},
-      {L"Drops", 62, LVCFMT_RIGHT},
-    };
+    constexpr std::array<ColumnSpec, kColumnCount> kColumns = {{
+      {L"ID", 64, LVCFMT_RIGHT},
+      {L"Login", 112, LVCFMT_LEFT},
+      {L"Role", 54, LVCFMT_CENTER},
+      {L"State", 78, LVCFMT_LEFT},
+      {L"Conn", 44, LVCFMT_CENTER},
+      {L"Path", 52, LVCFMT_CENTER},
+      {L"RTT", 70, LVCFMT_RIGHT},
+      {L"Age", 58, LVCFMT_RIGHT},
+      {L"Local Cand", 156, LVCFMT_LEFT},
+      {L"Remote Cand", 156, LVCFMT_LEFT},
+      {L"UDP", 54, LVCFMT_RIGHT},
+      {L"TX (pkts / bytes)", 108, LVCFMT_RIGHT},
+      {L"RX (pkts / bytes)", 108, LVCFMT_RIGHT},
+      {L"Drops", 58, LVCFMT_RIGHT},
+      {L"Restarts", 148, LVCFMT_LEFT},
+    }};
 
     void SetListItemText(HWND list, int row, int col, const std::wstring& text)
     {
@@ -189,6 +252,7 @@ namespace native_ice::ui
         mLastTooltip.clear();
         mLastHeader.clear();
         mLastHint.clear();
+        mHintSetAt.reset();
         mSelectedPeerId.reset();
         mStarted = true;
         mThread = std::thread([this]() { ThreadMain(); });
@@ -221,7 +285,24 @@ namespace native_ice::ui
         std::int64_t remoteId = 0;
         bool offerer = false;
         PeerSeverity severity = PeerSeverity::Normal;
+        std::array<PeerSeverity, kColumnCount> cellSeverity{};
+        std::wstring tooltip;
       };
+
+      void SetHintMessage(const std::wstring& msg)
+      {
+        mLastHint = msg;
+        mHintSetAt = std::chrono::steady_clock::now();
+        if (mHint != nullptr) {
+          SetWindowTextW(mHint, mLastHint.c_str());
+        }
+      }
+
+      void ClearHintMessage()
+      {
+        mLastHint.clear();
+        mHintSetAt.reset();
+      }
 
       void ThreadMain()
       {
@@ -268,7 +349,7 @@ namespace native_ice::ui
           WS_OVERLAPPEDWINDOW,
           CW_USEDEFAULT,
           CW_USEDEFAULT,
-          ScalePx(1420, initDpi),
+          ScalePx(1400, initDpi),
           ScalePx(560, initDpi),
           nullptr,
           nullptr,
@@ -311,8 +392,14 @@ namespace native_ice::ui
 
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-          TranslateMessage(&msg);
-          DispatchMessageW(&msg);
+          if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            HideMainWindow();
+            continue;
+          }
+          if (!IsDialogMessageW(hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+          }
         }
 
         if (mSource.setFastRefresh) {
@@ -380,9 +467,19 @@ namespace native_ice::ui
         if (mPeerList == nullptr) {
           return;
         }
-        for (int i = 0; i < static_cast<int>(sizeof(kColumns) / sizeof(kColumns[0])); ++i) {
-          SendMessageW(mPeerList, LVM_SETCOLUMNWIDTH, static_cast<WPARAM>(i), ScalePx(kColumns[i].width, dpi));
+        int fixedTotal = 0;
+        const int lastIdx = static_cast<int>(kColumnCount) - 1;
+        for (int i = 0; i < lastIdx; ++i) {
+          const int w = ScalePx(kColumns[static_cast<std::size_t>(i)].width, dpi);
+          fixedTotal += w;
+          SendMessageW(mPeerList, LVM_SETCOLUMNWIDTH, static_cast<WPARAM>(i), w);
         }
+        RECT rc{};
+        GetClientRect(mPeerList, &rc);
+        const int clientW = static_cast<int>(rc.right - rc.left);
+        const int minLast = ScalePx(kColumns[static_cast<std::size_t>(lastIdx)].width, dpi);
+        const int lastW = std::max(minLast, clientW - fixedTotal);
+        SendMessageW(mPeerList, LVM_SETCOLUMNWIDTH, static_cast<WPARAM>(lastIdx), lastW);
       }
 
       void AddTrayIcon()
@@ -458,15 +555,15 @@ namespace native_ice::ui
         );
         ListView_SetExtendedListViewStyle(
           mPeerList,
-          LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER
+          LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP | LVS_EX_INFOTIP
         );
 
-        for (int i = 0; i < static_cast<int>(sizeof(kColumns) / sizeof(kColumns[0])); ++i) {
+        for (int i = 0; i < static_cast<int>(kColumnCount); ++i) {
           LVCOLUMNW col{};
           col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
-          col.fmt = kColumns[i].format;
-          col.cx = ScalePx(kColumns[i].width, mDpi);
-          col.pszText = const_cast<wchar_t*>(kColumns[i].title);
+          col.fmt = kColumns[static_cast<std::size_t>(i)].format;
+          col.cx = ScalePx(kColumns[static_cast<std::size_t>(i)].width, mDpi);
+          col.pszText = const_cast<wchar_t*>(kColumns[static_cast<std::size_t>(i)].title);
           col.iSubItem = i;
           SendMessageW(mPeerList, LVM_INSERTCOLUMNW, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(&col));
         }
@@ -474,14 +571,14 @@ namespace native_ice::ui
         mBtnReconnect = CreateWindowExW(
           0, L"BUTTON", L"Reconnect",
           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-          0, 0, 110, 28,
+          0, 0, 100, 28,
           hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnReconnect)), hInstance, nullptr
         );
 
         mBtnOpenLog = CreateWindowExW(
           0, L"BUTTON", L"Open log",
           WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-          0, 0, 100, 28,
+          0, 0, 92, 28,
           hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdBtnOpenLog)), hInstance, nullptr
         );
 
@@ -508,18 +605,21 @@ namespace native_ice::ui
         const int gap = ScalePx(8, mDpi);
         const int headerH = ScalePx(56, mDpi);
         const int bottomH = ScalePx(30, mDpi);
-        const int btnReconnectW = ScalePx(110, mDpi);
-        const int btnOpenLogW = ScalePx(100, mDpi);
+        const int btnReconnectW = ScalePx(100, mDpi);
+        const int btnOpenLogW = ScalePx(92, mDpi);
         const int listY = margin + headerH + ScalePx(6, mDpi);
         const int listH = std::max(ScalePx(80, mDpi), h - listY - bottomH - margin * 2);
         const int bottomY = listY + listH + margin;
 
         MoveWindow(mHeader, margin, margin, w - margin * 2, headerH, TRUE);
         MoveWindow(mPeerList, margin, listY, w - margin * 2, listH, TRUE);
-        MoveWindow(mBtnReconnect, margin, bottomY, btnReconnectW, bottomH, TRUE);
-        MoveWindow(mBtnOpenLog, margin + btnReconnectW + gap, bottomY, btnOpenLogW, bottomH, TRUE);
-        const int hintX = margin + btnReconnectW + gap + btnOpenLogW + ScalePx(12, mDpi);
-        MoveWindow(mHint, hintX, bottomY, std::max(ScalePx(60, mDpi), w - hintX - margin), bottomH, TRUE);
+        int x = margin;
+        MoveWindow(mBtnReconnect, x, bottomY, btnReconnectW, bottomH, TRUE);
+        x += btnReconnectW + gap;
+        MoveWindow(mBtnOpenLog, x, bottomY, btnOpenLogW, bottomH, TRUE);
+        x += btnOpenLogW + ScalePx(12, mDpi);
+        MoveWindow(mHint, x, bottomY, std::max(ScalePx(60, mDpi), w - x - margin), bottomH, TRUE);
+        ResizeColumns(mDpi);
       }
 
       void ShowMainWindow()
@@ -538,6 +638,9 @@ namespace native_ice::ui
           ShowWindow(mHwnd, SW_SHOW);
         }
         SetForegroundWindow(mHwnd);
+        if (mPeerList != nullptr) {
+          SetFocus(mPeerList);
+        }
         SetTimer(mHwnd, kTimerRefresh, kRefreshIntervalMs, nullptr);
       }
 
@@ -564,8 +667,9 @@ namespace native_ice::ui
           return;
         }
         AppendMenuW(menu, MF_STRING, kMenuShowWindow, L"Show window");
-        UINT logFlags = MF_STRING | (snap.logPath.empty() ? MF_GRAYED : 0);
+        const UINT logFlags = MF_STRING | (snap.logPath.empty() ? MF_GRAYED : 0);
         AppendMenuW(menu, logFlags, kMenuOpenLog, L"Open log");
+        AppendMenuW(menu, logFlags, kMenuShowLogFolder, L"Show log in folder");
         SetMenuDefaultItem(menu, kMenuShowWindow, FALSE);
 
         POINT pt{};
@@ -593,8 +697,75 @@ namespace native_ice::ui
           case kMenuOpenLog:
             DoOpenLog();
             break;
+          case kMenuShowLogFolder:
+            DoShowLogInExplorer();
+            break;
           default:
             break;
+        }
+      }
+
+      void ShowPeerContextMenu(int screenX, int screenY)
+      {
+        if (mHwnd == nullptr || !mSource.getSnapshot) {
+          return;
+        }
+        const int sel = ListView_GetNextItem(mPeerList, -1, LVNI_SELECTED);
+        const bool canReconnect = (sel >= 0 && static_cast<std::size_t>(sel) < mRows.size() &&
+                                   mRows[static_cast<std::size_t>(sel)].offerer);
+        const auto snap = mSource.getSnapshot();
+        HMENU menu = CreatePopupMenu();
+        if (menu == nullptr) {
+          return;
+        }
+        AppendMenuW(menu, MF_STRING | (canReconnect ? 0 : MF_GRAYED), kMenuReconnect, L"Reconnect");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        const UINT logFlags = MF_STRING | (snap.logPath.empty() ? MF_GRAYED : 0);
+        AppendMenuW(menu, logFlags, kMenuOpenLog, L"Open log");
+        AppendMenuW(menu, logFlags, kMenuShowLogFolder, L"Show log in folder");
+
+        const UINT cmd = static_cast<UINT>(TrackPopupMenu(
+          menu,
+          TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+          screenX,
+          screenY,
+          0,
+          mHwnd,
+          nullptr
+        ));
+        DestroyMenu(menu);
+        if (mShuttingDown) {
+          return;
+        }
+        switch (cmd) {
+          case kMenuReconnect:
+            DoReconnectSelected();
+            break;
+          case kMenuOpenLog:
+            DoOpenLog();
+            break;
+          case kMenuShowLogFolder:
+            DoShowLogInExplorer();
+            break;
+          default:
+            break;
+        }
+      }
+
+      void OpenFolderFallback(const std::wstring& pathW, const wchar_t* hintOnOk)
+      {
+        const std::wstring dirW = ParentDir(pathW);
+        if (dirW.empty() || GetFileAttributesW(dirW.c_str()) == INVALID_FILE_ATTRIBUTES) {
+          SetHintMessage(L"Log file and folder not found");
+          return;
+        }
+        const auto res = reinterpret_cast<INT_PTR>(
+          ShellExecuteW(mHwnd, L"open", dirW.c_str(), nullptr, nullptr, SW_SHOWNORMAL)
+        );
+        if (res > 32) {
+          SetHintMessage(hintOnOk);
+        } else {
+          SetHintMessage(L"Failed to open log folder");
         }
       }
 
@@ -607,15 +778,39 @@ namespace native_ice::ui
         if (snap.logPath.empty()) {
           return;
         }
-        const std::wstring pathW = PathToWide(snap.logPath);
+        const std::wstring pathW = ResolveFullPath(PathToWide(snap.logPath));
+        if (GetFileAttributesW(pathW.c_str()) == INVALID_FILE_ATTRIBUTES) {
+          OpenFolderFallback(pathW, L"Log file not created yet \x2014 opened folder");
+          return;
+        }
         const auto res = reinterpret_cast<INT_PTR>(
           ShellExecuteW(mHwnd, L"open", pathW.c_str(), nullptr, nullptr, SW_SHOWNORMAL)
         );
         if (res <= 32) {
-          mLastHint = L"Failed to open log file";
-          if (mHint != nullptr) {
-            SetWindowTextW(mHint, mLastHint.c_str());
-          }
+          SetHintMessage(L"Failed to open log file");
+        }
+      }
+
+      void DoShowLogInExplorer()
+      {
+        if (!mSource.getSnapshot) {
+          return;
+        }
+        const auto snap = mSource.getSnapshot();
+        if (snap.logPath.empty()) {
+          return;
+        }
+        const std::wstring pathW = ResolveFullPath(PathToWide(snap.logPath));
+        if (GetFileAttributesW(pathW.c_str()) == INVALID_FILE_ATTRIBUTES) {
+          OpenFolderFallback(pathW, L"Log file not created yet \x2014 opened folder");
+          return;
+        }
+        const std::wstring args = L"/select,\"" + pathW + L"\"";
+        const auto res = reinterpret_cast<INT_PTR>(
+          ShellExecuteW(mHwnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL)
+        );
+        if (res <= 32) {
+          SetHintMessage(L"Failed to open Explorer");
         }
       }
 
@@ -630,10 +825,7 @@ namespace native_ice::ui
           return;
         }
         mSource.requestReconnect(meta.remoteId);
-        mLastHint = L"Reconnect requested for peer " + std::to_wstring(meta.remoteId);
-        if (mHint != nullptr) {
-          SetWindowTextW(mHint, mLastHint.c_str());
-        }
+        SetHintMessage(L"Reconnect requested for peer " + std::to_wstring(meta.remoteId));
       }
 
       void UpdateSelectionControls()
@@ -641,24 +833,24 @@ namespace native_ice::ui
         if (mBtnReconnect == nullptr || mHint == nullptr) {
           return;
         }
+        if (mHintSetAt.has_value() && std::chrono::steady_clock::now() - *mHintSetAt >= kHintTtl) {
+          ClearHintMessage();
+        }
         const int sel = ListView_GetNextItem(mPeerList, -1, LVNI_SELECTED);
         if (sel < 0 || static_cast<std::size_t>(sel) >= mRows.size()) {
           mSelectedPeerId.reset();
           EnableWindow(mBtnReconnect, FALSE);
-          SetWindowTextW(
-            mHint,
-            mLastHint.empty() ? L"Select an Offer peer to reconnect" : mLastHint.c_str()
-          );
+          const wchar_t* text = mLastHint.empty()
+            ? L"Select an Offer peer to reconnect"
+            : mLastHint.c_str();
+          SetWindowTextW(mHint, text);
           return;
         }
         const auto& meta = mRows[static_cast<std::size_t>(sel)];
         mSelectedPeerId = meta.remoteId;
         if (meta.offerer) {
           EnableWindow(mBtnReconnect, TRUE);
-          SetWindowTextW(
-            mHint,
-            mLastHint.empty() ? L"Ready" : mLastHint.c_str()
-          );
+          SetWindowTextW(mHint, mLastHint.empty() ? L"Ready" : mLastHint.c_str());
         } else {
           EnableWindow(mBtnReconnect, FALSE);
           SetWindowTextW(
@@ -682,7 +874,8 @@ namespace native_ice::ui
         }
         UpdateTrayTooltip(snap);
 
-        const std::wstring headerText = Utf8ToWide(FormatHeaderText(snap));
+        const std::string nowStr = FormatCurrentTime();
+        const std::wstring headerText = Utf8ToWide(FormatHeaderText(snap, nowStr));
         if (headerText != mLastHeader) {
           mLastHeader = headerText;
           SetWindowTextW(mHeader, headerText.c_str());
@@ -706,6 +899,8 @@ namespace native_ice::ui
         }
 
         if (!sameShape) {
+          const int scrollX = GetScrollPos(mPeerList, SB_HORZ);
+          const int topIndex = ListView_GetTopIndex(mPeerList);
           mRebuildingList = true;
           SendMessageW(mPeerList, WM_SETREDRAW, FALSE, 0);
           ListView_DeleteAllItems(mPeerList);
@@ -720,7 +915,11 @@ namespace native_ice::ui
             std::wstring idText = std::to_wstring(p.remoteId);
             item.pszText = const_cast<wchar_t*>(idText.c_str());
             SendMessageW(mPeerList, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
-            mRows.push_back({p.remoteId, p.offerer, ClassifyPeerSeverity(p)});
+            RowMeta meta;
+            meta.remoteId = p.remoteId;
+            meta.offerer = p.offerer;
+            meta.severity = ClassifyPeerSeverity(p);
+            mRows.push_back(std::move(meta));
             if (mSelectedPeerId.has_value() && *mSelectedPeerId == p.remoteId) {
               reselectRow = static_cast<int>(i);
             }
@@ -728,7 +927,19 @@ namespace native_ice::ui
           if (reselectRow >= 0) {
             ListView_SetItemState(mPeerList, reselectRow, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
           } else if (mSelectedPeerId.has_value()) {
-            mLastHint.clear();
+            ClearHintMessage();
+          }
+          if (!mRows.empty() && (scrollX > 0 || topIndex > 0)) {
+            RECT itemRc{};
+            itemRc.left = LVIR_BOUNDS;
+            SendMessageW(mPeerList, LVM_GETITEMRECT, 0, reinterpret_cast<LPARAM>(&itemRc));
+            const int rowH = std::max(1, static_cast<int>(itemRc.bottom - itemRc.top));
+            const int clampedTop = std::min(topIndex, static_cast<int>(mRows.size()) - 1);
+            const int dx = scrollX - GetScrollPos(mPeerList, SB_HORZ);
+            const int dy = (clampedTop - ListView_GetTopIndex(mPeerList)) * rowH;
+            if (dx != 0 || dy != 0) {
+              SendMessageW(mPeerList, LVM_SCROLL, static_cast<WPARAM>(dx), static_cast<LPARAM>(dy));
+            }
           }
           SendMessageW(mPeerList, WM_SETREDRAW, TRUE, 0);
           RedrawWindow(mPeerList, nullptr, nullptr, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
@@ -738,28 +949,37 @@ namespace native_ice::ui
         bool severityChanged = false;
         for (std::size_t i = 0; i < snap.peers.size(); ++i) {
           const auto& p = snap.peers[i];
+          auto& meta = mRows[i];
           const PeerSeverity sev = ClassifyPeerSeverity(p);
-          if (mRows[i].severity != sev) {
-            mRows[i].severity = sev;
+          if (meta.severity != sev) {
+            meta.severity = sev;
             severityChanged = true;
           }
-          mRows[i].offerer = p.offerer;
+          for (std::size_t c = 0; c < kColumnCount; ++c) {
+            const PeerSeverity csev = ClassifyCellSeverity(p, static_cast<PeerColumn>(c));
+            if (meta.cellSeverity[c] != csev) {
+              meta.cellSeverity[c] = csev;
+              severityChanged = true;
+            }
+          }
+          meta.offerer = p.offerer;
+          meta.tooltip = Utf8ToWide(FormatPeerTooltip(p));
           const int row = static_cast<int>(i);
-          SetListItemText(mPeerList, row, 0, std::to_wstring(p.remoteId));
-          SetListItemText(mPeerList, row, 1, Utf8ToWide(p.remoteLogin));
-          SetListItemText(mPeerList, row, 2, p.offerer ? L"Offer" : L"Answer");
-          SetListItemText(mPeerList, row, 3, Utf8ToWide(netlink::IceStateName(p.state)));
-          SetListItemText(mPeerList, row, 4, p.connected ? L"Yes" : L"No");
-          SetListItemText(mPeerList, row, 5, p.connected ? (p.usingRelay ? L"relay" : L"direct") : L"\x2014");
-          SetListItemText(mPeerList, row, 6, Utf8ToWide(FormatRtt(p)));
-          SetListItemText(mPeerList, row, 7, Utf8ToWide(FormatAge(p.lastActivityAgeMs)));
-          SetListItemText(mPeerList, row, 8, Utf8ToWide(FormatCandidate(p.localCandAddr, p.localCandType)));
-          SetListItemText(mPeerList, row, 9, Utf8ToWide(FormatCandidate(p.remoteCandAddr, p.remoteCandType)));
-          SetListItemText(mPeerList, row, 10, std::to_wstring(p.localUdpPort));
-          SetListItemText(mPeerList, row, 11, Utf8ToWide(FormatTraffic(p.txPackets, p.txBytes)));
-          SetListItemText(mPeerList, row, 12, Utf8ToWide(FormatTraffic(p.rxPackets, p.rxBytes)));
-          SetListItemText(mPeerList, row, 13, Utf8ToWide(FormatRestarts(p)));
-          SetListItemText(mPeerList, row, 14, Utf8ToWide(FormatDrops(p)));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Id), std::to_wstring(p.remoteId));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Login), Utf8ToWide(p.remoteLogin));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Role), p.offerer ? L"Offer" : L"Answer");
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::State), Utf8ToWide(netlink::IceStateName(p.state)));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Conn), p.connected ? L"Yes" : L"No");
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Path), p.connected ? (p.usingRelay ? L"relay" : L"direct") : L"\x2014");
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Rtt), Utf8ToWide(FormatRtt(p)));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Age), Utf8ToWide(FormatAge(p.lastActivityAgeMs)));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::LocalCand), Utf8ToWide(FormatCandidate(p.localCandAddr, p.localCandType)));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::RemoteCand), Utf8ToWide(FormatCandidate(p.remoteCandAddr, p.remoteCandType)));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::UdpPort), std::to_wstring(p.localUdpPort));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Tx), Utf8ToWide(FormatTraffic(p.txPackets, p.txBytes)));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Rx), Utf8ToWide(FormatTraffic(p.rxPackets, p.rxBytes)));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Drops), Utf8ToWide(FormatDrops(p)));
+          SetListItemText(mPeerList, row, static_cast<int>(PeerColumn::Restarts), Utf8ToWide(FormatRestarts(p)));
         }
         if (severityChanged) {
           InvalidateRect(mPeerList, nullptr, FALSE);
@@ -854,6 +1074,28 @@ namespace native_ice::ui
                 break;
             }
             break;
+          case WM_CONTEXTMENU:
+            if (reinterpret_cast<HWND>(wp) == mPeerList) {
+              const int x = static_cast<short>(LOWORD(lp));
+              const int y = static_cast<short>(HIWORD(lp));
+              if (x == -1 && y == -1) {
+                POINT pt{};
+                const int sel = ListView_GetNextItem(mPeerList, -1, LVNI_SELECTED);
+                if (sel >= 0) {
+                  RECT rc{};
+                  rc.left = LVIR_BOUNDS;
+                  SendMessageW(mPeerList, LVM_GETITEMRECT, static_cast<WPARAM>(sel), reinterpret_cast<LPARAM>(&rc));
+                  pt.x = rc.left + ScalePx(20, mDpi);
+                  pt.y = rc.bottom;
+                }
+                ClientToScreen(mPeerList, &pt);
+                ShowPeerContextMenu(pt.x, pt.y);
+              } else {
+                ShowPeerContextMenu(x, y);
+              }
+              return 0;
+            }
+            break;
           case WM_NOTIFY: {
             const auto* hdr = reinterpret_cast<const NMHDR*>(lp);
             if (hdr == nullptr || hdr->idFrom != static_cast<UINT_PTR>(kIdPeerList)) {
@@ -866,28 +1108,60 @@ namespace native_ice::ui
               }
               if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                 const auto idx = static_cast<std::size_t>(cd->nmcd.dwItemSpec);
-                if (idx < mRows.size() &&
+                if (idx < mRows.size() && ShouldUseCustomColors() &&
                     ListView_GetItemState(mPeerList, static_cast<int>(idx), LVIS_SELECTED) == 0)
                 {
-                  switch (mRows[idx].severity) {
-                    case PeerSeverity::Error:
-                      cd->clrTextBk = RGB(255, 224, 224);
-                      return CDRF_NEWFONT;
-                    case PeerSeverity::Warning:
-                      cd->clrTextBk = RGB(255, 244, 214);
-                      return CDRF_NEWFONT;
-                    case PeerSeverity::Normal:
-                      break;
+                  return CDRF_NOTIFYSUBITEMDRAW;
+                }
+                return CDRF_DODEFAULT;
+              }
+              if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                const auto idx = static_cast<std::size_t>(cd->nmcd.dwItemSpec);
+                const auto sub = static_cast<std::size_t>(cd->iSubItem);
+                if (idx < mRows.size() && sub < kColumnCount) {
+                  const PeerSeverity cellSev = mRows[idx].cellSeverity[sub];
+                  const PeerSeverity rowSev = mRows[idx].severity;
+                  if (cellSev == PeerSeverity::Error) {
+                    cd->clrTextBk = RGB(255, 196, 196);
+                    cd->clrText = RGB(0, 0, 0);
+                    return CDRF_NEWFONT;
+                  }
+                  if (cellSev == PeerSeverity::Warning) {
+                    cd->clrTextBk = RGB(255, 228, 168);
+                    cd->clrText = RGB(0, 0, 0);
+                    return CDRF_NEWFONT;
+                  }
+                  if (rowSev == PeerSeverity::Error) {
+                    cd->clrTextBk = RGB(255, 232, 232);
+                    cd->clrText = RGB(0, 0, 0);
+                    return CDRF_NEWFONT;
+                  }
+                  if (rowSev == PeerSeverity::Warning) {
+                    cd->clrTextBk = RGB(255, 246, 224);
+                    cd->clrText = RGB(0, 0, 0);
+                    return CDRF_NEWFONT;
                   }
                 }
                 return CDRF_DODEFAULT;
               }
+            } else if (hdr->code == LVN_GETINFOTIPW) {
+              auto* info = reinterpret_cast<NMLVGETINFOTIPW*>(lp);
+              const auto idx = static_cast<std::size_t>(info->iItem);
+              if (idx < mRows.size() && info->pszText != nullptr && info->cchTextMax > 0) {
+                wcsncpy_s(
+                  info->pszText,
+                  static_cast<std::size_t>(info->cchTextMax),
+                  mRows[idx].tooltip.c_str(),
+                  _TRUNCATE
+                );
+              }
+              return 0;
             } else if (!mRebuildingList && hdr->code == LVN_ITEMCHANGED) {
               const auto* nmlv = reinterpret_cast<const NMLISTVIEW*>(lp);
               if ((nmlv->uChanged & LVIF_STATE) &&
                   ((nmlv->uNewState ^ nmlv->uOldState) & LVIS_SELECTED))
               {
-                mLastHint.clear();
+                ClearHintMessage();
                 UpdateSelectionControls();
               }
             }
@@ -964,6 +1238,7 @@ namespace native_ice::ui
       std::wstring mLastTooltip;
       std::wstring mLastHeader;
       std::wstring mLastHint;
+      std::optional<std::chrono::steady_clock::time_point> mHintSetAt;
       std::vector<RowMeta> mRows;
       std::optional<std::int64_t> mSelectedPeerId;
     };

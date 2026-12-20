@@ -11,14 +11,47 @@ namespace native_ice::ui
     constexpr std::int64_t kStaleActivityMs = 3000;
     constexpr std::int64_t kHighRttMs = 150;
     constexpr std::size_t kMaxTrayTooltipChars = 127;
+
+    bool IsPeerFailed(const bridge::PeerSnapshot& peer)
+    {
+      return peer.state == netlink::IceState::Failed || peer.state == netlink::IceState::Disconnected;
+    }
+
+    bool IsPeerStale(const bridge::PeerSnapshot& peer)
+    {
+      return peer.connected && peer.lastActivityAgeMs > kStaleActivityMs;
+    }
+
+    struct PeerSummary
+    {
+      std::size_t ok = 0;
+      std::size_t relay = 0;
+      std::size_t fail = 0;
+      std::size_t connecting = 0;
+    };
+
+    PeerSummary SummarizePeers(const bridge::BridgeSnapshot& snap)
+    {
+      PeerSummary s;
+      for (const auto& peer : snap.peers) {
+        if (IsPeerFailed(peer) || IsPeerStale(peer)) {
+          ++s.fail;
+        } else if (peer.connected) {
+          ++s.ok;
+          if (peer.usingRelay) {
+            ++s.relay;
+          }
+        } else {
+          ++s.connecting;
+        }
+      }
+      return s;
+    }
   } // namespace
 
   PeerSeverity ClassifyPeerSeverity(const bridge::PeerSnapshot& peer)
   {
-    if (peer.state == netlink::IceState::Failed || peer.state == netlink::IceState::Disconnected) {
-      return PeerSeverity::Error;
-    }
-    if (peer.connected && peer.lastActivityAgeMs > kStaleActivityMs) {
+    if (IsPeerFailed(peer) || IsPeerStale(peer)) {
       return PeerSeverity::Error;
     }
     if (!peer.connected) {
@@ -27,7 +60,33 @@ namespace native_ice::ui
     if (peer.usingRelay || (peer.rttMs >= 0 && peer.rttMs > kHighRttMs)) {
       return PeerSeverity::Warning;
     }
+    if (peer.outboundDropped > 0 || peer.dupDropped > 0) {
+      return PeerSeverity::Warning;
+    }
     return PeerSeverity::Normal;
+  }
+
+  PeerSeverity ClassifyCellSeverity(const bridge::PeerSnapshot& peer, PeerColumn col)
+  {
+    switch (col) {
+      case PeerColumn::State:
+        if (IsPeerFailed(peer)) {
+          return PeerSeverity::Error;
+        }
+        return peer.connected ? PeerSeverity::Normal : PeerSeverity::Warning;
+      case PeerColumn::Path:
+        return (peer.connected && peer.usingRelay) ? PeerSeverity::Warning : PeerSeverity::Normal;
+      case PeerColumn::Rtt:
+        return (peer.rttMs >= 0 && peer.rttMs > kHighRttMs) ? PeerSeverity::Warning : PeerSeverity::Normal;
+      case PeerColumn::Age:
+        return IsPeerStale(peer) ? PeerSeverity::Error : PeerSeverity::Normal;
+      case PeerColumn::Drops:
+        return (peer.outboundDropped > 0 || peer.dupDropped > 0) ? PeerSeverity::Warning : PeerSeverity::Normal;
+      case PeerColumn::Restarts:
+        return peer.restartCount > 0 ? PeerSeverity::Warning : PeerSeverity::Normal;
+      default:
+        return PeerSeverity::Normal;
+    }
   }
 
   void SortPeers(std::vector<bridge::PeerSnapshot>& peers)
@@ -149,6 +208,23 @@ namespace native_ice::ui
     return out.str();
   }
 
+  std::string FormatPeerTooltip(const bridge::PeerSnapshot& peer)
+  {
+    std::ostringstream out;
+    out << (peer.remoteLogin.empty() ? "-" : peer.remoteLogin)
+        << " (" << peer.remoteId << ") — "
+        << (peer.offerer ? "Offerer" : "Answerer (waits for remote offer)")
+        << "\r\nState: " << netlink::IceStateName(peer.state)
+        << "  RTT: " << FormatRtt(peer)
+        << "  Age: " << FormatAge(peer.lastActivityAgeMs)
+        << "\r\nLocal: " << FormatCandidate(peer.localCandAddr, peer.localCandType)
+        << "\r\nRemote: " << FormatCandidate(peer.remoteCandAddr, peer.remoteCandType)
+        << "\r\nDup sent: " << peer.dupSent
+        << "  Drops (out/dup): " << peer.outboundDropped << " / " << peer.dupDropped
+        << "\r\nRestarts: " << FormatRestarts(peer);
+    return out.str();
+  }
+
   std::string FormatWindowTitle(const bridge::BridgeSnapshot& snap)
   {
     std::string user = snap.localLogin.empty() ? "-" : snap.localLogin;
@@ -161,21 +237,7 @@ namespace native_ice::ui
 
   std::string FormatTrayTooltip(const bridge::BridgeSnapshot& snap)
   {
-    std::size_t connectedCount = 0;
-    std::size_t relayCount = 0;
-    std::size_t failedCount = 0;
-    for (const auto& peer : snap.peers) {
-      const bool isFailed = (peer.state == netlink::IceState::Failed || peer.state == netlink::IceState::Disconnected);
-      const bool isStale = (peer.connected && peer.lastActivityAgeMs > kStaleActivityMs);
-      if (isFailed || isStale) {
-        ++failedCount;
-      } else if (peer.connected) {
-        ++connectedCount;
-        if (peer.usingRelay) {
-          ++relayCount;
-        }
-      }
-    }
+    const auto s = SummarizePeers(snap);
     std::string user = snap.localLogin.empty() ? "-" : snap.localLogin;
     std::ostringstream out;
     out << "FAF ICE: " << user << " (" << snap.localId << ")";
@@ -183,12 +245,16 @@ namespace native_ice::ui
       out << " #" << snap.gameId;
     }
     if (!snap.peers.empty()) {
-      out << " - " << connectedCount << "/" << snap.peers.size() << " ok";
-      if (relayCount > 0) {
-        out << ", " << relayCount << " relay";
-      }
-      if (failedCount > 0) {
-        out << ", " << failedCount << " fail";
+      if (s.ok == 0 && s.fail == 0 && s.connecting > 0) {
+        out << " - 0/" << snap.peers.size() << " connecting";
+      } else {
+        out << " - " << s.ok << "/" << snap.peers.size() << " ok";
+        if (s.relay > 0) {
+          out << ", " << s.relay << " relay";
+        }
+        if (s.fail > 0) {
+          out << ", " << s.fail << " fail";
+        }
       }
     } else if (snap.sessionHoldRemainingSec >= 0) {
       out << " - hold " << snap.sessionHoldRemainingSec << "s";
@@ -204,8 +270,12 @@ namespace native_ice::ui
     return text;
   }
 
-  std::string FormatHeaderText(const bridge::BridgeSnapshot& snap)
+  std::string FormatHeaderText(
+    const bridge::BridgeSnapshot& snap,
+    const std::string& updatedTime
+  )
   {
+    const auto s = SummarizePeers(snap);
     std::ostringstream hdr;
     hdr << "User: " << (snap.localLogin.empty() ? "-" : snap.localLogin)
         << " (" << snap.localId << ")";
@@ -225,6 +295,18 @@ namespace native_ice::ui
         << "    GPGNet: " << snap.gpgnetPort << (snap.gpgnetConnected ? " (connected)" : " (waiting)")
         << "    Lobby UDP: " << snap.lobbyPort
         << "    GameState: " << snap.gameState;
+    if (!snap.peers.empty()) {
+      hdr << "    Peers: " << s.ok << "/" << snap.peers.size() << " ok";
+      if (s.relay > 0) {
+        hdr << ", " << s.relay << " relay";
+      }
+      if (s.fail > 0) {
+        hdr << ", " << s.fail << " fail";
+      }
+    }
+    if (!updatedTime.empty()) {
+      hdr << "    Updated: " << updatedTime;
+    }
     return hdr.str();
   }
 } // namespace native_ice::ui
