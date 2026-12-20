@@ -21,6 +21,18 @@ namespace native_ice::bridge
     return data != nullptr && size == 9 && data[0] == static_cast<std::uint8_t>('e');
   }
 
+  std::optional<std::uint64_t> DecodeEchoPacket(const std::uint8_t* data, std::size_t size)
+  {
+    if (!IsEchoPacket(data, size)) {
+      return std::nullopt;
+    }
+    std::uint64_t ms = 0;
+    for (int i = 0; i < 8; ++i) {
+      ms = (ms << 8) | static_cast<std::uint64_t>(data[1 + i]);
+    }
+    return ms;
+  }
+
   PeerSession::PeerSession(
     std::int64_t localId,
     std::int64_t remoteId,
@@ -92,12 +104,33 @@ namespace native_ice::bridge
     return mAgent;
   }
 
+  namespace
+  {
+    std::int64_t SteadyNowMs(std::chrono::steady_clock::time_point tp)
+    {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count();
+    }
+  } // namespace
+
   netlink::SelectedCandidatePair PeerSession::SelectedCandidates() const
   {
+    if (mSelectedCached) {
+      return mSelectedCandidates;
+    }
     if (const auto agent = GetAgent()) {
       return agent->SelectedCandidates();
     }
     return {};
+  }
+
+  std::int64_t PeerSession::LastActivityAgeMs(std::chrono::steady_clock::time_point now) const
+  {
+    const std::int64_t last = mLastActivityMs.load(std::memory_order_relaxed);
+    if (last < 0) {
+      return -1;
+    }
+    const std::int64_t cur = SteadyNowMs(now);
+    return cur >= last ? (cur - last) : 0;
   }
 
   void PeerSession::ResetAgentAndPendingState(bool clearDuplicates)
@@ -124,6 +157,10 @@ namespace native_ice::bridge
     mHasLocalOffer = false;
     mGatheringTimedOut = false;
     mSawEchoReply.store(false);
+    mRttMs.store(-1, std::memory_order_relaxed);
+    mLastActivityMs.store(-1, std::memory_order_relaxed);
+    mSelectedCached = false;
+    mSelectedCandidates = {};
     mUsingRelay = false;
   }
 
@@ -182,7 +219,10 @@ namespace native_ice::bridge
 
   void PeerSession::RestartAgent(std::chrono::steady_clock::time_point now, const char* reason)
   {
-    Log("Peer " + std::to_string(mRemoteId) + " restarting ICE (" + (reason ? reason : "unknown") + ")");
+    const char* safeReason = reason ? reason : "unknown";
+    mRestartCount.fetch_add(1, std::memory_order_relaxed);
+    mLastRestartReason.store(safeReason, std::memory_order_relaxed);
+    Log("Peer " + std::to_string(mRemoteId) + " restarting ICE (" + safeReason + ")");
     mOfferCooldownUntil.reset();
     mLastRestart = now;
     mLastEchoSent = now;
@@ -205,6 +245,20 @@ namespace native_ice::bridge
         Log("Peer " + std::to_string(mRemoteId) + " failed to restart ICE agent");
       }
     }
+  }
+
+  bool PeerSession::Reconnect(std::chrono::steady_clock::time_point now)
+  {
+    if (!mOfferer) {
+      return false;
+    }
+    if (mLastManualReconnect.has_value() && (now - *mLastManualReconnect < kManualReconnectCooldown)) {
+      Log("Peer " + std::to_string(mRemoteId) + " manual reconnect skipped (cooldown)");
+      return false;
+    }
+    mLastManualReconnect = now;
+    RestartAgent(now, "manual reconnect");
+    return true;
   }
 
   void PeerSession::OnRemoteIceMsg(const netlink::CandidatesMessage& msg)
@@ -255,6 +309,7 @@ namespace native_ice::bridge
       return;
     }
     if (IsEchoPacket(data, size)) {
+      mLastActivityMs.store(SteadyNowMs(std::chrono::steady_clock::now()), std::memory_order_relaxed);
       if (!mOfferer) {
         {
           std::lock_guard lock(mEventMutex);
@@ -266,15 +321,26 @@ namespace native_ice::bridge
         }
       } else {
         mSawEchoReply.store(true);
+        if (const auto sentMs = DecodeEchoPacket(data, size)) {
+          const auto nowMs = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()
+            ).count()
+          );
+          if (nowMs >= *sentMs && (nowMs - *sentMs) <= 60000) {
+            mRttMs.store(static_cast<std::int64_t>(nowMs - *sentMs), std::memory_order_relaxed);
+          }
+        }
       }
       return;
     }
 
     if (size > 1 && data[0] == static_cast<std::uint8_t>('d') && mUdp != kInvalidSocket) {
+      mLastActivityMs.store(SteadyNowMs(std::chrono::steady_clock::now()), std::memory_order_relaxed);
       if (mOfferer) {
         mSawEchoReply.store(true);
       }
-      sendto(
+      const int sent = sendto(
         mUdp,
         reinterpret_cast<const char*>(data + 1),
         static_cast<int>(size - 1),
@@ -282,6 +348,10 @@ namespace native_ice::bridge
         reinterpret_cast<const sockaddr*>(&mGameDest),
         sizeof(mGameDest)
       );
+      if (sent > 0) {
+        mRxPackets.fetch_add(1, std::memory_order_relaxed);
+        mRxBytes.fetch_add(static_cast<std::uint64_t>(size - 1), std::memory_order_relaxed);
+      }
     }
   }
 
@@ -320,18 +390,27 @@ namespace native_ice::bridge
           FlushPendingOutbound(now);
         }
         const bool sent = (mConnected && agent && mOutboundCount == 0 && agent->Send(mRecvBuf.data(), pktSize));
-        if (!sent && mHasEverConnected) {
+        if (sent) {
+          mTxPackets.fetch_add(1, std::memory_order_relaxed);
+          mTxBytes.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
+        } else if (mHasEverConnected) {
           EnqueueOutbound(now, mRecvBuf.data(), pktSize);
         }
         if (sent && mDuplicateMs >= 0 && mConnected && !mUsingRelay) {
           if (mDuplicateMs == 0) {
-            agent->Send(mRecvBuf.data(), pktSize);
+            if (agent->Send(mRecvBuf.data(), pktSize)) {
+              mTxPackets.fetch_add(1, std::memory_order_relaxed);
+              mTxBytes.fetch_add(static_cast<std::uint64_t>(n), std::memory_order_relaxed);
+              mDupSent.fetch_add(1, std::memory_order_relaxed);
+            }
           } else if (mDupCount < kMaxPendingDuplicates) {
             auto& slot = mPendingDuplicates[mDupTail];
             slot.sendAt = now + std::chrono::milliseconds(mDuplicateMs);
             slot.pkt.assign(mRecvBuf.data(), mRecvBuf.data() + pktSize);
             mDupTail = (mDupTail + 1) % kMaxPendingDuplicates;
             ++mDupCount;
+          } else {
+            mDupDropped.fetch_add(1, std::memory_order_relaxed);
           }
         }
       }
@@ -374,12 +453,18 @@ namespace native_ice::bridge
           mHasEverConnected = true;
           mLastEchoSent = now;
           mLastEchoReply = now;
+          mLastActivityMs.store(SteadyNowMs(now), std::memory_order_relaxed);
           mHandshakeTimeout = kInitialHandshakeTimeout;
           const auto agent = GetAgent();
           mUsingRelay = mForceRelay || (agent && agent->IsUsingRelay());
+          mSelectedCandidates = agent ? agent->SelectedCandidates() : netlink::SelectedCandidatePair{};
+          mSelectedCached = true;
           Log("Peer " + std::to_string(mRemoteId) + " path: " + (mUsingRelay ? "relay" : "direct"));
         } else {
           mUsingRelay = false;
+          mSelectedCached = false;
+          mSelectedCandidates = {};
+          mRttMs.store(-1, std::memory_order_relaxed);
         }
         if (mCallbacks.onConnectedChanged) {
           mCallbacks.onConnectedChanged(mConnected);
@@ -388,6 +473,8 @@ namespace native_ice::bridge
         // libjuice may reach Connected on a fast TURN relay pair first and later nominate a direct pair at Completed.
         const auto agent = GetAgent();
         const bool nowRelay = mForceRelay || (agent && agent->IsUsingRelay());
+        mSelectedCandidates = agent ? agent->SelectedCandidates() : netlink::SelectedCandidatePair{};
+        mSelectedCached = true;
         if (nowRelay != mUsingRelay) {
           mUsingRelay = nowRelay;
           Log("Peer " + std::to_string(mRemoteId) + " path: " + (mUsingRelay ? "relay" : "direct"));
@@ -490,7 +577,11 @@ namespace native_ice::bridge
     if (const auto agent = GetAgent(); mConnected && !mUsingRelay && agent) {
       while (mDupCount > 0 && mPendingDuplicates[mDupHead].sendAt <= now) {
         const auto& dup = mPendingDuplicates[mDupHead];
-        agent->Send(dup.pkt.data(), dup.pkt.size());
+        if (agent->Send(dup.pkt.data(), dup.pkt.size()) && dup.pkt.size() > 1) {
+          mTxPackets.fetch_add(1, std::memory_order_relaxed);
+          mTxBytes.fetch_add(static_cast<std::uint64_t>(dup.pkt.size() - 1), std::memory_order_relaxed);
+          mDupSent.fetch_add(1, std::memory_order_relaxed);
+        }
         mDupHead = (mDupHead + 1) % kMaxPendingDuplicates;
         --mDupCount;
       }
@@ -554,6 +645,7 @@ namespace native_ice::bridge
     if (mOutboundCount == kMaxPendingOutbound) {
       mOutboundHead = (mOutboundHead + 1) % kMaxPendingOutbound;
       --mOutboundCount;
+      mOutboundDropped.fetch_add(1, std::memory_order_relaxed);
     }
     auto& slot = mPendingOutbound[mOutboundTail];
     slot.queuedAt = now;
@@ -573,10 +665,15 @@ namespace native_ice::bridge
       if (now - slot.queuedAt > kPendingOutboundTtl) {
         mOutboundHead = (mOutboundHead + 1) % kMaxPendingOutbound;
         --mOutboundCount;
+        mOutboundDropped.fetch_add(1, std::memory_order_relaxed);
         continue;
       }
       if (!agent->Send(slot.pkt.data(), slot.pkt.size())) {
         break;
+      }
+      if (slot.pkt.size() > 1) {
+        mTxPackets.fetch_add(1, std::memory_order_relaxed);
+        mTxBytes.fetch_add(static_cast<std::uint64_t>(slot.pkt.size() - 1), std::memory_order_relaxed);
       }
       mOutboundHead = (mOutboundHead + 1) % kMaxPendingOutbound;
       --mOutboundCount;

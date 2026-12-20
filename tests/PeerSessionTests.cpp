@@ -1025,3 +1025,151 @@ TEST(PeerSessionTests, OffererRetriesAfterRestartAgentFailure)
   offerer.Close();
   CloseSocket(gameSock);
 }
+
+TEST(PeerSessionTests, EchoPacketDecodeRoundTripAndInvalid)
+{
+  const std::uint64_t expected = 0x0102030405060708ULL;
+  const auto pkt = EncodeEchoPacket(expected);
+  const auto decoded = DecodeEchoPacket(pkt.data(), pkt.size());
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(*decoded, expected);
+
+  EXPECT_FALSE(DecodeEchoPacket(nullptr, 9).has_value());
+  EXPECT_FALSE(DecodeEchoPacket(pkt.data(), 8).has_value());
+  const std::uint8_t wrongPrefix[] = {'d', 1, 2, 3, 4, 5, 6, 7, 8};
+  EXPECT_FALSE(DecodeEchoPacket(wrongPrefix, sizeof(wrongPrefix)).has_value());
+}
+
+TEST(PeerSessionTests, ManualReconnectAllowedOnlyForOfferer)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t portA = 0;
+  std::uint16_t portB = 0;
+  SocketHandle sockA = BindUdpLoopback("127.0.0.1", portA);
+  SocketHandle sockB = BindUdpLoopback("127.0.0.1", portB);
+  ASSERT_NE(sockA, kInvalidSocket);
+  ASSERT_NE(sockB, kInvalidSocket);
+
+  std::vector<std::string> offerLogs;
+  PeerSessionCallbacks cbA;
+  cbA.onLog = [&](const std::string& line) { offerLogs.push_back(line); };
+  PeerSession offerer(1, 2, "B", true, false, "127.0.0.1", "127.0.0.1", portA, cbA);
+  ASSERT_TRUE(offerer.Start({}));
+
+  PeerSessionCallbacks cbB;
+  PeerSession answerer(2, 1, "A", false, false, "127.0.0.1", "127.0.0.1", portB, cbB);
+  ASSERT_TRUE(answerer.Start({}));
+
+  EXPECT_FALSE(answerer.Reconnect());
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_TRUE(offerer.Reconnect(t0));
+  EXPECT_FALSE(offerer.Reconnect(t0 + std::chrono::seconds(1)));
+  EXPECT_TRUE(offerer.Reconnect(t0 + std::chrono::seconds(2)));
+  EXPECT_EQ(offerer.RestartCount(), 2u);
+  ASSERT_NE(offerer.LastRestartReason(), nullptr);
+  EXPECT_STREQ(offerer.LastRestartReason(), "manual reconnect");
+  EXPECT_TRUE(std::any_of(offerLogs.begin(), offerLogs.end(), [](const std::string& line) {
+    return line.find("manual reconnect") != std::string::npos;
+  }));
+
+  offerer.Close();
+  answerer.Close();
+  CloseSocket(sockA);
+  CloseSocket(sockB);
+}
+
+TEST(PeerSessionTests, MetricsAndRttUpdatedOverLocalIceLink)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t portA = 0;
+  std::uint16_t portB = 0;
+  SocketHandle gameSockA = BindUdpLoopback("127.0.0.1", portA);
+  SocketHandle gameSockB = BindUdpLoopback("127.0.0.1", portB);
+  ASSERT_NE(gameSockA, kInvalidSocket);
+  ASSERT_NE(gameSockB, kInvalidSocket);
+
+  std::optional<CandidatesMessage> msgFromA;
+  std::optional<CandidatesMessage> msgFromB;
+  PeerSessionCallbacks cbA;
+  cbA.onLocalCandidates = [&](const CandidatesMessage& msg) { msgFromA = msg; };
+  PeerSessionCallbacks cbB;
+  cbB.onLocalCandidates = [&](const CandidatesMessage& msg) { msgFromB = msg; };
+
+  PeerSession sessionA(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", portA, cbA);
+  PeerSession sessionB(2, 1, "PlayerA", false, false, "127.0.0.1", "127.0.0.1", portB, cbB);
+  ASSERT_TRUE(sessionA.Start({}));
+  ASSERT_TRUE(sessionB.Start({}));
+
+  bool forwardedAtoB = false;
+  bool forwardedBtoA = false;
+  const auto connectDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < connectDeadline) {
+    const auto now = std::chrono::steady_clock::now();
+    sessionA.Tick(now);
+    sessionB.Tick(now);
+    if (!forwardedAtoB && msgFromA.has_value()) {
+      forwardedAtoB = true;
+      sessionB.OnRemoteIceMsg(*msgFromA);
+    }
+    if (!forwardedBtoA && msgFromB.has_value()) {
+      forwardedBtoA = true;
+      sessionA.OnRemoteIceMsg(*msgFromB);
+    }
+    if (sessionA.IsConnected() && sessionB.IsConnected()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(sessionA.IsConnected());
+  ASSERT_TRUE(sessionB.IsConnected());
+
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+  dst.sin_port = htons(sessionA.LocalUdpPort());
+  const std::string payload = "telemetry-metrics-check";
+  ASSERT_EQ(
+    sendto(gameSockA, payload.data(), static_cast<int>(payload.size()), 0,
+      reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)),
+    static_cast<int>(payload.size())
+  );
+
+  // Wait > 1s on steady_clock so Tick sends an echo packet with current timestamp.
+  const auto rttDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  bool gotPayload = false;
+  bool echoTriggered = false;
+  while (std::chrono::steady_clock::now() < rttDeadline && (!gotPayload || sessionA.RttMs() < 0)) {
+    sessionA.PollUdpToIce();
+    sessionB.PollUdpToIce();
+    const auto now = std::chrono::steady_clock::now();
+    sessionA.Tick(now);
+    sessionB.Tick(now);
+    if (!echoTriggered) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+      sessionA.Tick(std::chrono::steady_clock::now());
+      echoTriggered = true;
+    }
+    if (!gotPayload) {
+      const auto res = TryRecvUdp(gameSockB);
+      if (res.ok && res.data == payload) {
+        gotPayload = true;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  EXPECT_TRUE(gotPayload);
+  EXPECT_GE(sessionA.TxPackets(), 1u);
+  EXPECT_GE(sessionA.TxBytes(), static_cast<std::uint64_t>(payload.size()));
+  EXPECT_GE(sessionB.RxPackets(), 1u);
+  EXPECT_GE(sessionB.RxBytes(), static_cast<std::uint64_t>(payload.size()));
+  EXPECT_GE(sessionA.RttMs(), 0);
+  EXPECT_EQ(sessionB.RttMs(), -1);
+
+  sessionA.Close();
+  sessionB.Close();
+  CloseSocket(gameSockA);
+  CloseSocket(gameSockB);
+}

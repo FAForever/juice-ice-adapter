@@ -29,6 +29,7 @@ namespace native_ice::bridge
 
   std::array<std::uint8_t, 9> EncodeEchoPacket(std::uint64_t timestampMs);
   bool IsEchoPacket(const std::uint8_t* data, std::size_t size);
+  std::optional<std::uint64_t> DecodeEchoPacket(const std::uint8_t* data, std::size_t size);
 
   class PeerSession
   {
@@ -59,11 +60,25 @@ namespace native_ice::bridge
     std::uint16_t LocalUdpPort() const { return mLocalUdpPort; }
     SocketHandle UdpSocket() const { return mUdp; }
     bool IsConnected() const { return mConnected; }
+    bool IsUsingRelay() const { return mUsingRelay; }
+    bool IsDuplicateActive() const { return mDuplicateMs >= 0 && mConnected && !mUsingRelay; }
     netlink::IceState State() const { return mState; }
     netlink::SelectedCandidatePair SelectedCandidates() const;
+    std::int64_t RttMs() const { return mRttMs.load(std::memory_order_relaxed); }
+    std::int64_t LastActivityAgeMs(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+    std::uint32_t RestartCount() const { return mRestartCount.load(std::memory_order_relaxed); }
+    const char* LastRestartReason() const { return mLastRestartReason.load(std::memory_order_relaxed); }
+    std::uint64_t TxPackets() const { return mTxPackets.load(std::memory_order_relaxed); }
+    std::uint64_t TxBytes() const { return mTxBytes.load(std::memory_order_relaxed); }
+    std::uint64_t RxPackets() const { return mRxPackets.load(std::memory_order_relaxed); }
+    std::uint64_t RxBytes() const { return mRxBytes.load(std::memory_order_relaxed); }
+    std::uint64_t OutboundDropped() const { return mOutboundDropped.load(std::memory_order_relaxed); }
+    std::uint64_t DupDropped() const { return mDupDropped.load(std::memory_order_relaxed); }
+    std::uint64_t DupSent() const { return mDupSent.load(std::memory_order_relaxed); }
     std::int64_t RemoteId() const { return mRemoteId; }
     const std::string& RemoteLogin() const { return mRemoteLogin; }
     bool IsOfferer() const { return mOfferer; }
+    bool Reconnect(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void Close();
     void SimulateIceStateForTesting(netlink::IceState state);
 
@@ -105,8 +120,21 @@ namespace native_ice::bridge
     bool mHasPendingEchoReply = false;
     std::array<std::uint8_t, 9> mPendingEchoReply{};
     std::atomic<bool> mSawEchoReply{false};
+    std::atomic<std::int64_t> mRttMs{-1};
+    std::atomic<std::int64_t> mLastActivityMs{-1};
+    std::atomic<std::uint32_t> mRestartCount{0};
+    std::atomic<const char*> mLastRestartReason{nullptr};
+    std::atomic<std::uint64_t> mTxPackets{0};
+    std::atomic<std::uint64_t> mTxBytes{0};
+    std::atomic<std::uint64_t> mRxPackets{0};
+    std::atomic<std::uint64_t> mRxBytes{0};
+    std::atomic<std::uint64_t> mOutboundDropped{0};
+    std::atomic<std::uint64_t> mDupDropped{0};
+    std::atomic<std::uint64_t> mDupSent{0};
 
     netlink::IceState mState = netlink::IceState::New;
+    netlink::SelectedCandidatePair mSelectedCandidates;
+    bool mSelectedCached = false;
     bool mConnected = false;
     bool mHasEverConnected = false;
     bool mUsingRelay = false;
@@ -143,12 +171,14 @@ namespace native_ice::bridge
     std::chrono::steady_clock::time_point mLastEchoSent{};
     std::chrono::steady_clock::time_point mLastEchoReply{};
     std::chrono::steady_clock::time_point mLastRestart{};
+    std::optional<std::chrono::steady_clock::time_point> mLastManualReconnect;
     std::optional<std::chrono::steady_clock::time_point> mOfferCooldownUntil;
     static constexpr std::chrono::milliseconds kGatheringTimeout{3500};
     static constexpr std::chrono::seconds kInitialHandshakeTimeout{6};
     static constexpr std::chrono::seconds kMaxHandshakeTimeout{24};
     static constexpr std::chrono::seconds kReofferPause{5};
     static constexpr std::chrono::seconds kFailedRestartCooldown{2};
+    static constexpr std::chrono::seconds kManualReconnectCooldown{2};
     static constexpr std::chrono::seconds kEchoInterval{1};
     static constexpr std::chrono::seconds kEchoTimeout{10};
     static constexpr std::chrono::milliseconds kDeferredRemoteDelay{300};

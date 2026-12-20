@@ -140,7 +140,12 @@ namespace native_ice::bridge
           }
         }
       } else if (arg == "--game-id") {
-        nextVal(i);
+        if (const char* v = nextVal(i)) {
+          std::int64_t parsed = 0;
+          if (ParseStrictInt(v, parsed)) {
+            opt.gameId = parsed;
+          }
+        }
       } else if (arg == "--login" || arg == "--user-name") {
         if (const char* v = nextVal(i)) opt.login = v;
       } else if (arg == "--rpc-port") {
@@ -172,6 +177,17 @@ namespace native_ice::bridge
         if (const char* v = nextVal(i)) opt.gameAddress = v;
       } else if (arg == "--log-file") {
         if (const char* v = nextVal(i)) opt.logPath = v;
+      } else if (arg == "--info-window" || arg == "--debug-window") {
+        opt.showUiOnStart = true;
+      } else if (arg == "--no-tray") {
+        opt.enableTray = false;
+      } else if (arg == "--delay-ui") {
+        if (const char* v = nextVal(i)) {
+          std::int64_t parsed = 0;
+          if (ParseStrictInt(v, parsed) && parsed >= 0) {
+            opt.delayUiMs = static_cast<int>(parsed > 60000 ? 60000 : parsed);
+          }
+        }
       }
       // Unknown flags (e.g. JVM/telemetry flags from FAF clients) are ignored.
     }
@@ -231,6 +247,15 @@ namespace native_ice::bridge
     , mLog(log)
   {
     mRpcCallbacks = BuildRpcCallbacks();
+    mSnapshot.localId = mOptions.id;
+    mSnapshot.gameId = mOptions.gameId;
+    mSnapshot.localLogin = mOptions.login;
+    mSnapshot.rpcPort = mOptions.rpcPort;
+    mSnapshot.gpgnetPort = mOptions.gpgnetPort;
+    mSnapshot.lobbyPort = mOptions.lobbyPort;
+    mSnapshot.forceRelay = mOptions.forceRelay;
+    mSnapshot.duplicateMs = mOptions.duplicateMs;
+    mSnapshot.logPath = mOptions.logPath;
   }
 
   Bridge::~Bridge()
@@ -289,6 +314,9 @@ namespace native_ice::bridge
       " GPGNet=" + std::to_string(mActualGpgnetPort) +
       " LobbyUDP=" + std::to_string(mLobbyPort)
     );
+    UpdateSnapshot();
+    mLastSnapshotAt = std::chrono::steady_clock::now();
+    mSnapshotDirty = false;
     return true;
   }
 
@@ -296,6 +324,127 @@ namespace native_ice::bridge
   {
     mQuit = true;
     mWakeup.Signal();
+  }
+
+  void Bridge::RequestReconnect(std::int64_t remoteId)
+  {
+    {
+      std::lock_guard lock(mReconnectMutex);
+      mPendingReconnects.push_back(remoteId);
+    }
+    mWakeup.Signal();
+  }
+
+  void Bridge::SetSnapshotEnabled(bool enabled)
+  {
+    mSnapshotEnabled.store(enabled, std::memory_order_relaxed);
+    if (enabled) {
+      mWakeup.Signal();
+    }
+  }
+
+  void Bridge::SetFastSnapshot(bool fast)
+  {
+    mFastSnapshot.store(fast, std::memory_order_relaxed);
+    if (fast) {
+      mWakeup.Signal();
+    }
+  }
+
+  BridgeSnapshot Bridge::Snapshot() const
+  {
+    std::lock_guard lock(mSnapshotMutex);
+    return mSnapshot;
+  }
+
+  void Bridge::DrainReconnectRequests(std::chrono::steady_clock::time_point now)
+  {
+    std::vector<std::int64_t> ids;
+    {
+      std::lock_guard lock(mReconnectMutex);
+      if (mPendingReconnects.empty()) {
+        return;
+      }
+      ids.swap(mPendingReconnects);
+    }
+    for (const auto remoteId : ids) {
+      auto it = mPeers.find(remoteId);
+      if (it == mPeers.end() || !it->second) {
+        mLog.Write("Manual reconnect ignored: peer " + std::to_string(remoteId) + " not found");
+        continue;
+      }
+      if (!it->second->IsOfferer()) {
+        mLog.Write("Manual reconnect ignored: peer " + std::to_string(remoteId) + " is not offerer");
+        continue;
+      }
+      if (it->second->Reconnect(now)) {
+        mSnapshotDirty = true;
+      }
+    }
+  }
+
+  void Bridge::UpdateSnapshot()
+  {
+    const auto now = std::chrono::steady_clock::now();
+    BridgeSnapshot next;
+    next.localId = mOptions.id;
+    next.gameId = mOptions.gameId;
+    next.localLogin = mOptions.login;
+    next.rpcPort = mActualRpcPort;
+    next.rpcConnected = (mRpcClient != kInvalidSocket);
+    next.gpgnetPort = mActualGpgnetPort;
+    next.gpgnetConnected = (mGpgClient != kInvalidSocket);
+    next.lobbyPort = mLobbyPort;
+    next.gameState = mGameState;
+    next.forceRelay = mOptions.forceRelay;
+    next.duplicateMs = mOptions.duplicateMs;
+    if (mSessionHoldDeadline.has_value()) {
+      if (*mSessionHoldDeadline > now) {
+        next.sessionHoldRemainingSec = std::chrono::duration_cast<std::chrono::seconds>(
+          *mSessionHoldDeadline - now + std::chrono::milliseconds(999)
+        ).count();
+      } else {
+        next.sessionHoldRemainingSec = 0;
+      }
+    }
+    next.iceServersSize = mIceServers.size();
+    next.logPath = mOptions.logPath;
+    next.peers.reserve(mPeers.size());
+    for (const auto& [id, peer] : mPeers) {
+      if (!peer) {
+        continue;
+      }
+      const auto sel = peer->SelectedCandidates();
+      PeerSnapshot ps;
+      ps.remoteId = peer->RemoteId();
+      ps.remoteLogin = peer->RemoteLogin();
+      ps.offerer = peer->IsOfferer();
+      ps.state = peer->State();
+      ps.connected = peer->IsConnected();
+      ps.usingRelay = peer->IsUsingRelay();
+      ps.duplicateActive = peer->IsDuplicateActive();
+      ps.localUdpPort = peer->LocalUdpPort();
+      ps.rttMs = peer->RttMs();
+      ps.lastActivityAgeMs = peer->LastActivityAgeMs(now);
+      ps.restartCount = peer->RestartCount();
+      if (const char* reason = peer->LastRestartReason()) {
+        ps.lastRestartReason = reason;
+      }
+      ps.txPackets = peer->TxPackets();
+      ps.txBytes = peer->TxBytes();
+      ps.rxPackets = peer->RxPackets();
+      ps.rxBytes = peer->RxBytes();
+      ps.outboundDropped = peer->OutboundDropped();
+      ps.dupDropped = peer->DupDropped();
+      ps.dupSent = peer->DupSent();
+      ps.localCandAddr = sel.localAddress;
+      ps.localCandType = sel.localType;
+      ps.remoteCandAddr = sel.remoteAddress;
+      ps.remoteCandType = sel.remoteType;
+      next.peers.push_back(std::move(ps));
+    }
+    std::lock_guard lock(mSnapshotMutex);
+    mSnapshot = std::move(next);
   }
 
   void Bridge::QueueRpcOutgoing()
@@ -449,6 +598,7 @@ namespace native_ice::bridge
       }
 
       const auto now = std::chrono::steady_clock::now();
+      DrainReconnectRequests(now);
       for (auto& [id, peer] : mPeers) {
         if (peer) {
           peer->Tick(now);
@@ -462,6 +612,16 @@ namespace native_ice::bridge
       }
       if (!mGpgOut.empty()) {
         FlushTcp(mGpgClient, mGpgOut);
+      }
+      if (mSnapshotEnabled.load(std::memory_order_relaxed)) {
+        const auto interval = mFastSnapshot.load(std::memory_order_relaxed)
+          ? std::chrono::milliseconds(250)
+          : std::chrono::milliseconds(1000);
+        if (mSnapshotDirty || now - mLastSnapshotAt >= interval) {
+          UpdateSnapshot();
+          mLastSnapshotAt = now;
+          mSnapshotDirty = false;
+        }
       }
     }
     return 0;
@@ -479,6 +639,7 @@ namespace native_ice::bridge
     FlushTcp(mGpgClient, mGpgOut);
 
     const auto now = std::chrono::steady_clock::now();
+    DrainReconnectRequests(now);
     for (auto& [id, peer] : mPeers) {
       if (peer) {
         peer->PollUdpToIce();
@@ -490,6 +651,10 @@ namespace native_ice::bridge
     QueueRpcOutgoing();
     FlushTcp(mRpcClient, mRpcOut);
     FlushTcp(mGpgClient, mGpgOut);
+
+    UpdateSnapshot();
+    mLastSnapshotAt = now;
+    mSnapshotDirty = false;
   }
 
   bool Bridge::IsInActiveMatch() const
@@ -524,6 +689,7 @@ namespace native_ice::bridge
     CancelSessionHold();
     mLog.Write("No game came back before hold timeout, closing peers");
     CloseAllPeers();
+    mSnapshotDirty = true;
     if (mRpcClient == kInvalidSocket && !IsInActiveMatch()) {
       mLog.Write("Stopping adapter after session hold timeout with no RPC client");
       RequestStop();
@@ -540,6 +706,7 @@ namespace native_ice::bridge
     } else {
       CancelSessionHold();
     }
+    mSnapshotDirty = true;
   }
 
   void Bridge::HandleRpcClientLost(const std::string& logReason)
@@ -550,6 +717,7 @@ namespace native_ice::bridge
     mRpcInPos = 0;
     mRpcOut.clear();
     mLog.Write(logReason);
+    mSnapshotDirty = true;
     if (!IsInActiveMatch()) {
       mLog.Write("Stopping adapter after RPC client disconnect outside active match");
       RequestStop();
@@ -575,6 +743,7 @@ namespace native_ice::bridge
     mRpcOut.clear();
     mRpcClient = client;
     mRpc.OnClientConnected();
+    mSnapshotDirty = true;
     mLog.Write("RPC client connected");
     return true;
   }
@@ -704,6 +873,7 @@ namespace native_ice::bridge
     ResetGpgClient(wasConnected, wasConnected && !keepPeers, wasConnected);
     mGpgClient = client;
     mRpc.NotifyConnectionStateChanged("Connected");
+    mSnapshotDirty = true;
     mLog.Write("GPGNet game client connected");
     return true;
   }
@@ -752,6 +922,7 @@ namespace native_ice::bridge
         std::holds_alternative<std::string>(msg.args[0]))
     {
       mGameState = std::get<std::string>(msg.args[0]);
+      mSnapshotDirty = true;
       mLog.Write("GameState -> " + mGameState);
       if (mGameState == "Idle") {
         mGameInLobby = false;
@@ -838,10 +1009,12 @@ namespace native_ice::bridge
       const char* stateName = netlink::IceStateName(state);
       mLog.Write("Peer " + std::to_string(remoteId) + " IceState -> " + stateName);
       mRpc.NotifyIceConnectionStateChanged(mOptions.id, remoteId, stateName);
+      mSnapshotDirty = true;
     };
     cb.onConnectedChanged = [this, remoteId](bool connected) {
       mLog.Write("Peer " + std::to_string(remoteId) + " connected -> " + (connected ? "true" : "false"));
       mRpc.NotifyConnected(mOptions.id, remoteId, connected);
+      mSnapshotDirty = true;
     };
     cb.onWakeup = [this]() {
       mWakeup.Signal();
@@ -869,6 +1042,7 @@ namespace native_ice::bridge
     }
     PeerSession* raw = peer.get();
     mPeers[remoteId] = std::move(peer);
+    mSnapshotDirty = true;
     return raw;
   }
 
@@ -923,6 +1097,7 @@ namespace native_ice::bridge
           ClosePeer(*it->second);
         }
         mPeers.erase(it);
+        mSnapshotDirty = true;
       }
     };
     cb.onSetLobbyInitMode = [this](const std::string& mode) {
@@ -931,9 +1106,11 @@ namespace native_ice::bridge
       } else {
         mInitMode = 0;
       }
+      mSnapshotDirty = true;
     };
     cb.onSetIceServers = [this](const nlohmann::json& servers) {
       mIceServers = netlink::ParseIceServersJson(servers);
+      mSnapshotDirty = true;
       netlink::PrefetchIceServers(mIceServers);
       std::size_t stunCount = 0;
       std::size_t turnCount = 0;
@@ -1023,6 +1200,7 @@ namespace native_ice::bridge
         } else {
           StartSessionHold();
         }
+        mSnapshotDirty = true;
       }
     };
     cb.onPeerPorts = [this]() {

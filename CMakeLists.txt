@@ -114,14 +114,40 @@ endif()
 # ---------------------------------------------------------------------------
 # Executable: juice-ice-adapter
 # ---------------------------------------------------------------------------
-add_executable(juice-ice-adapter
-  src/main.cpp
-)
-
-target_link_libraries(juice-ice-adapter
-  PRIVATE
-    native_ice_core
-)
+if(WIN32)
+  add_executable(juice-ice-adapter
+    src/main.cpp
+    src/ui/AdapterUi.h
+    src/ui/AdapterUi_win.cpp
+    src/ui/DiagnosticsView.h
+    src/ui/DiagnosticsView.cpp
+    src/ui/resource.h
+    src/ui/resource.rc
+  )
+  target_link_libraries(juice-ice-adapter
+    PRIVATE
+      native_ice_core
+      comctl32
+      shell32
+      user32
+      gdi32
+  )
+  if(MSVC)
+    target_link_options(juice-ice-adapter PRIVATE "/MANIFEST:NO")
+  endif()
+else()
+  add_executable(juice-ice-adapter
+    src/main.cpp
+    src/ui/AdapterUi.h
+    src/ui/AdapterUi_stub.cpp
+    src/ui/DiagnosticsView.h
+    src/ui/DiagnosticsView.cpp
+  )
+  target_link_libraries(juice-ice-adapter
+    PRIVATE
+      native_ice_core
+  )
+endif()
 
 if(WIN32)
   target_compile_definitions(juice-ice-adapter PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -152,6 +178,8 @@ if(BUILD_TESTING)
     tests/RpcProtocolTests.cpp
     tests/BridgeIntegrationTests.cpp
     tests/LibjuiceBugTests.cpp
+    tests/DiagnosticsViewTests.cpp
+    src/ui/DiagnosticsView.cpp
   )
   target_link_libraries(native_ice_tests
     PRIVATE

@@ -1381,3 +1381,137 @@ TEST(BridgeIntegrationTests, SendToGpgNetStringifiesOutOfRangeIntegers)
   CloseSocket(gpg);
   CloseSocket(rpc);
 }
+
+TEST(BridgeIntegrationTests, ParseBridgeArgsUiFlags)
+{
+  {
+    const char* argv[] = {"juice-ice-adapter"};
+    const auto opt = ParseBridgeArgs(1, const_cast<char**>(argv));
+    EXPECT_TRUE(opt.enableTray);
+    EXPECT_FALSE(opt.showUiOnStart);
+    EXPECT_EQ(opt.delayUiMs, 0);
+  }
+  {
+    const char* argv[] = {"juice-ice-adapter", "--info-window", "--no-tray", "--delay-ui", "250", "--game-id", "555777"};
+    const auto opt = ParseBridgeArgs(7, const_cast<char**>(argv));
+    EXPECT_FALSE(opt.enableTray);
+    EXPECT_TRUE(opt.showUiOnStart);
+    EXPECT_EQ(opt.delayUiMs, 250);
+    EXPECT_EQ(opt.gameId, 555777);
+  }
+  {
+    const char* argv[] = {"juice-ice-adapter", "--debug-window", "--delay-ui", "999999"};
+    const auto opt = ParseBridgeArgs(4, const_cast<char**>(argv));
+    EXPECT_TRUE(opt.enableTray);
+    EXPECT_TRUE(opt.showUiOnStart);
+    EXPECT_EQ(opt.delayUiMs, 60000);
+  }
+  {
+    const char* argv[] = {"juice-ice-adapter", "--delay-ui", "-5"};
+    const auto opt = ParseBridgeArgs(3, const_cast<char**>(argv));
+    EXPECT_EQ(opt.delayUiMs, 0);
+  }
+  {
+    const char* argv[] = {"juice-ice-adapter", "--delay-ui", "abc"};
+    const auto opt = ParseBridgeArgs(3, const_cast<char**>(argv));
+    EXPECT_EQ(opt.delayUiMs, 0);
+  }
+}
+
+TEST(BridgeIntegrationTests, BridgeSnapshotAndReconnectQueue)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  const auto logPath = (
+    std::filesystem::temp_directory_path() /
+    ("juice_snapshot_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".log")
+  ).string();
+  std::filesystem::remove(logPath);
+  {
+    Logger log(logPath);
+
+    BridgeOptions opts;
+    opts.id = 1001;
+    opts.login = "LocalHero";
+    opts.rpcPort = 0;
+    opts.gpgnetPort = 0;
+    opts.forceRelay = true;
+    opts.duplicateMs = 15;
+    opts.logPath = logPath;
+
+    Bridge bridge(opts, log);
+    ASSERT_TRUE(bridge.Listen());
+
+    const auto initialSnap = bridge.Snapshot();
+    EXPECT_EQ(initialSnap.localId, 1001);
+    EXPECT_EQ(initialSnap.localLogin, "LocalHero");
+    EXPECT_EQ(initialSnap.rpcPort, bridge.RpcPort());
+    EXPECT_EQ(initialSnap.gpgnetPort, bridge.GpgnetPort());
+    EXPECT_TRUE(initialSnap.forceRelay);
+    EXPECT_EQ(initialSnap.duplicateMs, 15);
+    EXPECT_FALSE(initialSnap.rpcConnected);
+    EXPECT_FALSE(initialSnap.gpgnetConnected);
+    EXPECT_EQ(initialSnap.logPath, logPath);
+
+    SocketHandle rpc = ConnectTcpLoopback(bridge.RpcPort());
+    SocketHandle gpg = ConnectTcpLoopback(bridge.GpgnetPort());
+    ASSERT_NE(rpc, kInvalidSocket);
+    ASSERT_NE(gpg, kInvalidSocket);
+
+    for (int i = 0; i < 10; ++i) {
+      bridge.PollOnce();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    SendGpg(gpg, {"GameState", {"Lobby"}});
+    SendRpcLine(rpc, {
+      {"jsonrpc", "2.0"},
+      {"id", 1},
+      {"method", "connectToPeer"},
+      {"params", {"OfferPeer", 2002, true}}
+    });
+    SendRpcLine(rpc, {
+      {"jsonrpc", "2.0"},
+      {"id", 2},
+      {"method", "connectToPeer"},
+      {"params", {"AnswerPeer", 2003, false}}
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline && bridge.Snapshot().peers.size() < 2) {
+      bridge.PollOnce();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    const auto snap = bridge.Snapshot();
+    EXPECT_TRUE(snap.rpcConnected);
+    EXPECT_TRUE(snap.gpgnetConnected);
+    EXPECT_EQ(snap.gameState, "Lobby");
+    ASSERT_EQ(snap.peers.size(), 2u);
+    EXPECT_EQ(snap.peers[0].remoteId, 2002);
+    EXPECT_EQ(snap.peers[0].remoteLogin, "OfferPeer");
+    EXPECT_TRUE(snap.peers[0].offerer);
+    EXPECT_EQ(snap.peers[0].rttMs, -1);
+    EXPECT_EQ(snap.peers[1].remoteId, 2003);
+    EXPECT_EQ(snap.peers[1].remoteLogin, "AnswerPeer");
+    EXPECT_FALSE(snap.peers[1].offerer);
+
+    bridge.RequestReconnect(9999);
+    bridge.RequestReconnect(2003);
+    bridge.RequestReconnect(2002);
+    bridge.PollOnce();
+
+    CloseSocket(gpg);
+    CloseSocket(rpc);
+  }
+
+  std::string contents;
+  {
+    std::ifstream ifs(logPath);
+    contents.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  }
+  EXPECT_NE(contents.find("Manual reconnect ignored: peer 9999 not found"), std::string::npos);
+  EXPECT_NE(contents.find("Manual reconnect ignored: peer 2003 is not offerer"), std::string::npos);
+  EXPECT_NE(contents.find("Peer 2002 restarting ICE (manual reconnect)"), std::string::npos);
+  std::filesystem::remove(logPath);
+}

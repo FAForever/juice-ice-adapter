@@ -116,7 +116,39 @@ Optional file path for [`Logger`](#logger) output in addition to `stderr`. See [
 --game-id <id>
 ```
 
-Accepted and consumed for CLI compatibility with `java-ice-adapter`; not stored in [`BridgeOptions`](#bridgeoptions). See [Bridge](learn.md#bridge).
+Sets the numeric game ID (`std::int64_t`, default `0`) stored in [`BridgeOptions`](#bridgeoptions) and displayed in the diagnostics window title and tray tooltip for distinguishing multiple adapter instances. See [Bridge](learn.md#bridge).
+
+### --info-window
+
+```text
+--info-window
+```
+
+Opens the unified Windows diagnostics window on startup (compatibility alias with `java-ice-adapter`). No-op on Linux where the UI backend is a headless stub. See [Bridge](learn.md#bridge).
+
+### --debug-window
+
+```text
+--debug-window
+```
+
+Opens the unified Windows diagnostics window on startup (same behavior as [`--info-window`](#--info-window)). No-op on Linux. See [Bridge](learn.md#bridge).
+
+### --delay-ui
+
+```text
+--delay-ui <ms>
+```
+
+Delays the initial window show by `ms` milliseconds (`0`–`60000`, default `0`) when [`--info-window`](#--info-window) or [`--debug-window`](#--debug-window) is set. See [Bridge](learn.md#bridge).
+
+### --no-tray
+
+```text
+--no-tray
+```
+
+Disables the Windows system tray icon. Without [`--info-window`](#--info-window) or [`--debug-window`](#--debug-window), runs completely headless; combined with them, shows the diagnostics window without a tray icon. See [Bridge](learn.md#bridge).
 
 ## JSON-RPC methods
 
@@ -270,6 +302,7 @@ Emitted when a [Peer Session](learn.md#peer-session) confirms bidirectional conn
 namespace native_ice::bridge {
   struct BridgeOptions {
     std::int64_t id = 0;
+    std::int64_t gameId = 0;
     std::string login;
     std::uint16_t rpcPort = 0;
     std::uint16_t gpgnetPort = 0;
@@ -279,11 +312,74 @@ namespace native_ice::bridge {
     std::string bindAddress;
     std::string gameAddress = "127.0.0.1";
     std::string logPath;
+    bool enableTray = true;
+    bool showUiOnStart = false;
+    int delayUiMs = 0;
   };
 }
 ```
 
 Configuration struct for [`Bridge`](#bridge). See [Bridge](learn.md#bridge).
+
+### PeerSnapshot
+
+```cpp
+namespace native_ice::bridge {
+  struct PeerSnapshot {
+    std::int64_t remoteId = 0;
+    std::string remoteLogin;
+    bool offerer = false;
+    netlink::IceState state = netlink::IceState::New;
+    bool connected = false;
+    bool usingRelay = false;
+    bool duplicateActive = false;
+    std::uint16_t localUdpPort = 0;
+    std::int64_t rttMs = -1;
+    std::int64_t lastActivityAgeMs = -1;
+    std::uint32_t restartCount = 0;
+    std::string lastRestartReason;
+    std::uint64_t txPackets = 0;
+    std::uint64_t txBytes = 0;
+    std::uint64_t rxPackets = 0;
+    std::uint64_t rxBytes = 0;
+    std::uint64_t outboundDropped = 0;
+    std::uint64_t dupDropped = 0;
+    std::uint64_t dupSent = 0;
+    std::string localCandAddr;
+    std::string localCandType;
+    std::string remoteCandAddr;
+    std::string remoteCandType;
+  };
+}
+```
+
+Thread-safe value copy of one [`PeerSession`](#peersession)'s diagnostics state inside [`BridgeSnapshot`](#bridgesnapshot). See [Peer Session](learn.md#peer-session).
+
+### BridgeSnapshot
+
+```cpp
+namespace native_ice::bridge {
+  struct BridgeSnapshot {
+    std::int64_t localId = 0;
+    std::int64_t gameId = 0;
+    std::string localLogin;
+    std::uint16_t rpcPort = 0;
+    bool rpcConnected = false;
+    std::uint16_t gpgnetPort = 0;
+    bool gpgnetConnected = false;
+    std::uint16_t lobbyPort = 0;
+    std::string gameState = "None";
+    bool forceRelay = false;
+    int duplicateMs = -1;
+    std::int64_t sessionHoldRemainingSec = -1;
+    std::size_t iceServersSize = 0;
+    std::string logPath;
+    std::vector<PeerSnapshot> peers;
+  };
+}
+```
+
+Thread-safe value copy of the [`Bridge`](#bridge) state returned by [`Bridge::Snapshot`](#bridge). See [Bridge](learn.md#bridge).
 
 ### ParseBridgeArgs
 
@@ -322,6 +418,10 @@ namespace native_ice::bridge {
     int Run();
     void PollOnce();
     void RequestStop();
+    void RequestReconnect(std::int64_t remoteId);
+    void SetSnapshotEnabled(bool enabled);
+    void SetFastSnapshot(bool fast);
+    BridgeSnapshot Snapshot() const;
     bool IsStopped() const;
     std::uint16_t RpcPort() const;
     std::uint16_t GpgnetPort() const;
@@ -464,11 +564,25 @@ namespace native_ice::bridge {
     std::uint16_t LocalUdpPort() const;
     SocketHandle UdpSocket() const;
     bool IsConnected() const;
+    bool IsUsingRelay() const;
+    bool IsDuplicateActive() const;
     netlink::IceState State() const;
     netlink::SelectedCandidatePair SelectedCandidates() const;
+    std::int64_t RttMs() const;
+    std::int64_t LastActivityAgeMs(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
+    std::uint32_t RestartCount() const;
+    const char* LastRestartReason() const;
+    std::uint64_t TxPackets() const;
+    std::uint64_t TxBytes() const;
+    std::uint64_t RxPackets() const;
+    std::uint64_t RxBytes() const;
+    std::uint64_t OutboundDropped() const;
+    std::uint64_t DupDropped() const;
+    std::uint64_t DupSent() const;
     std::int64_t RemoteId() const;
     const std::string& RemoteLogin() const;
     bool IsOfferer() const;
+    bool Reconnect(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void Close();
   };
 }
@@ -495,6 +609,16 @@ namespace native_ice::bridge {
 ```
 
 Returns `true` when `size == 9` and `data[0] == 'e'` (`0x65`). Used to intercept **Echo Packets** before forwarding UDP payloads to the game. See [Peer Session](learn.md#peer-session).
+
+### DecodeEchoPacket
+
+```cpp
+namespace native_ice::bridge {
+  std::optional<std::uint64_t> DecodeEchoPacket(const std::uint8_t* data, std::size_t size);
+}
+```
+
+Extracts the big-endian `timestampMs` from a 9-byte **Echo Packet**, returning `std::nullopt` if invalid. Used by offerer [`PeerSession`](#peersession) instances to compute `RttMs()`. See [Peer Session](learn.md#peer-session).
 
 ### IceState
 

@@ -22,6 +22,7 @@ namespace native_ice::bridge
   struct BridgeOptions
   {
     std::int64_t id = 0;
+    std::int64_t gameId = 0;
     std::string login;
     std::uint16_t rpcPort = 0;
     std::uint16_t gpgnetPort = 0;
@@ -31,6 +32,55 @@ namespace native_ice::bridge
     std::string bindAddress;
     std::string gameAddress = "127.0.0.1";
     std::string logPath;
+    bool enableTray = true;
+    bool showUiOnStart = false;
+    int delayUiMs = 0;
+  };
+
+  struct PeerSnapshot
+  {
+    std::int64_t remoteId = 0;
+    std::string remoteLogin;
+    bool offerer = false;
+    netlink::IceState state = netlink::IceState::New;
+    bool connected = false;
+    bool usingRelay = false;
+    bool duplicateActive = false;
+    std::uint16_t localUdpPort = 0;
+    std::int64_t rttMs = -1;
+    std::int64_t lastActivityAgeMs = -1;
+    std::uint32_t restartCount = 0;
+    std::string lastRestartReason;
+    std::uint64_t txPackets = 0;
+    std::uint64_t txBytes = 0;
+    std::uint64_t rxPackets = 0;
+    std::uint64_t rxBytes = 0;
+    std::uint64_t outboundDropped = 0;
+    std::uint64_t dupDropped = 0;
+    std::uint64_t dupSent = 0;
+    std::string localCandAddr;
+    std::string localCandType;
+    std::string remoteCandAddr;
+    std::string remoteCandType;
+  };
+
+  struct BridgeSnapshot
+  {
+    std::int64_t localId = 0;
+    std::int64_t gameId = 0;
+    std::string localLogin;
+    std::uint16_t rpcPort = 0;
+    bool rpcConnected = false;
+    std::uint16_t gpgnetPort = 0;
+    bool gpgnetConnected = false;
+    std::uint16_t lobbyPort = 0;
+    std::string gameState = "None";
+    bool forceRelay = false;
+    int duplicateMs = -1;
+    std::int64_t sessionHoldRemainingSec = -1;
+    std::size_t iceServersSize = 0;
+    std::string logPath;
+    std::vector<PeerSnapshot> peers;
   };
 
   BridgeOptions ParseBridgeArgs(int argc, char** argv);
@@ -58,6 +108,10 @@ namespace native_ice::bridge
     int Run();
     void PollOnce();
     void RequestStop();
+    void RequestReconnect(std::int64_t remoteId);
+    void SetSnapshotEnabled(bool enabled);
+    void SetFastSnapshot(bool fast);
+    BridgeSnapshot Snapshot() const;
     bool IsStopped() const { return mQuit; }
 
     std::uint16_t RpcPort() const { return mActualRpcPort; }
@@ -81,6 +135,8 @@ namespace native_ice::bridge
     void CloseAllPeers();
     void SendGpgMessage(const GpgMessage& msg);
     void QueueOrSendLobbyMessage(const GpgMessage& msg);
+    void DrainReconnectRequests(std::chrono::steady_clock::time_point now);
+    void UpdateSnapshot();
     void QueueRpcOutgoing();
     void FlushTcp(SocketHandle& sock, std::vector<std::uint8_t>& outBuf);
 
@@ -132,6 +188,14 @@ namespace native_ice::bridge
     };
 
     std::map<std::int64_t, std::unique_ptr<PeerSession>> mPeers;
+    mutable std::mutex mSnapshotMutex;
+    BridgeSnapshot mSnapshot;
+    std::chrono::steady_clock::time_point mLastSnapshotAt{};
+    std::atomic<bool> mSnapshotEnabled{false};
+    std::atomic<bool> mFastSnapshot{false};
+    bool mSnapshotDirty = true;
+    std::mutex mReconnectMutex;
+    std::vector<std::int64_t> mPendingReconnects;
     WakeupChannel mWakeup;
     std::vector<pollfd> mPollFds;
     std::vector<PollTag> mPollTags;
