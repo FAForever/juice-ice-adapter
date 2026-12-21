@@ -122,7 +122,7 @@ def check_coverage(entries: dict[str, str]) -> list[str]:
     cli_flags = set(re.findall(r'arg == "(--[a-z-]+)"', m_args.group(0))) if m_args else set()
     for flag in sorted(cli_flags):
         if flag not in entries:
-            errors.append(f"Coverage: CLI flag '{flag}' missing from docs/reference.md")
+            errors.append(f"Coverage: CLI flag '{flag}' (from Bridge.cpp ParseBridgeArgs) missing from docs/reference.md")
 
     # 2. JSON-RPC methods from RpcProtocol.cpp HandleLine
     rpc_cpp = (ROOT / "src" / "bridge" / "RpcProtocol.cpp").read_text(encoding="utf-8")
@@ -155,7 +155,7 @@ def check_coverage(entries: dict[str, str]) -> list[str]:
             continue
         if not re.search(rf"\b{re.escape(entry_name)}\b", headers_text):
             errors.append(
-                f"Coverage: reference entry '{entry_name}' not found in public headers, CLI flags, or RPC methods"
+                f"Coverage: reference entry '{entry_name}' not found in public headers, CLI flags (scanned from Bridge.cpp ParseBridgeArgs), or RPC methods"
             )
     return errors
 
@@ -166,7 +166,9 @@ def check_cross_links(entries: dict[str, str]) -> list[str]:
     # Every Reference entry must link to learn.md
     for name, body in entries.items():
         if "learn.md#" not in body:
-            errors.append(f"Cross-link: Reference entry '{name}' has no link to learn.md#<concept>")
+            errors.append(
+                f"Cross-link: Reference entry '{name}' has no link to learn.md#<concept> (e.g. 'See [Bridge](learn.md#bridge).')"
+            )
 
     # Every inline-code export mention in Learn and Guides must link to reference.md#<anchor>
     export_names = set(entries.keys())

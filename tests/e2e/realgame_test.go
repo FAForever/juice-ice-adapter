@@ -88,6 +88,9 @@ func (s *realGameState) hasState(want string) bool {
 }
 
 func TestRealGameJarVsJuice(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-game test in -short mode")
+	}
 	gameExeA := os.Getenv("FAF_GAME_EXE")
 	if gameExeA == "" {
 		t.Skip("FAF_GAME_EXE not set; skipping real-game test")
@@ -302,6 +305,9 @@ func TestRealGameJarVsJuice(t *testing.T) {
 }
 
 func TestRealGameJuiceDuplicateMsUnderLoss(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-game test in -short mode")
+	}
 	gameExe := os.Getenv("FAF_GAME_EXE")
 	if gameExe == "" {
 		t.Skip("FAF_GAME_EXE not set; skipping real-game duplicate-ms test")

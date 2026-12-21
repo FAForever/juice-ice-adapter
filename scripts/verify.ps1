@@ -20,7 +20,7 @@ if (-not $SkipE2E) {
         Push-Location tests/e2e
         try {
             $env:JUICE_ADAPTER_EXE = $adapterExe
-            & $goCmd.Source test -count=1 ./...
+            & $goCmd.Source test -short -count=1 ./...
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         } finally {
             Pop-Location

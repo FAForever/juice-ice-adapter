@@ -10,7 +10,7 @@ Run the Go end-to-end suite in `tests/e2e` against the compiled `juice-ice-adapt
 | `tests/e2e/realgame_test.go` | Real Forged Alliance match | Needs `FAF_GAME_EXE` |
 | `tests/e2e/rpc.go` | JSON-RPC & GPGNet test client | `RpcClient.Call` returns `RpcMessage{Result json.RawMessage}` |
 
-For fast iteration on a new Go E2E test, run `scripts/verify.ps1 -SkipE2E` and `go test -v -count=1 -run <TestName> ./...` in `tests/e2e`, then run full `scripts/verify.ps1` once before committing.
+For fast iteration on a new Go E2E test, run `scripts/verify.ps1 -SkipE2E` and `go test -v -count=1 -run <TestName> ./...` in `tests/e2e`, then run full `scripts/verify.ps1` once before committing (`verify.ps1` passes `-short`, skipping `realgame_test.go`).
 
 ## 1. Local configuration (`.env`)
 
