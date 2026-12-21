@@ -444,9 +444,15 @@ namespace native_ice::netlink
     return msg;
   }
 
-  std::vector<IceServerConfig> ParseIceServersJson(const nlohmann::json& serversArray)
+  std::vector<IceServerConfig> ParseIceServersJson(
+    const nlohmann::json& serversArray,
+    std::size_t* dedupedCount
+  )
   {
     std::vector<IceServerConfig> result;
+    if (dedupedCount != nullptr) {
+      *dedupedCount = 0;
+    }
     if (!serversArray.is_array()) {
       return result;
     }
@@ -478,6 +484,30 @@ namespace native_ice::netlink
       }
     }
 
-    return result;
+    // Deduplicate preserving first-seen priority order (e.g. turn:host:3478 and ?transport=udp).
+    std::vector<IceServerConfig> deduped;
+    deduped.reserve(result.size());
+    for (auto& s : result) {
+      const bool isDup = std::any_of(deduped.begin(), deduped.end(), [&](const IceServerConfig& existing) {
+        if (!s.stunHost.empty() && !existing.stunHost.empty()) {
+          return EqualsIgnoreCaseAscii(s.stunHost, existing.stunHost) && s.stunPort == existing.stunPort;
+        }
+        if (s.stunHost.empty() && existing.stunHost.empty()) {
+          return EqualsIgnoreCaseAscii(s.turnHost, existing.turnHost) &&
+                 s.turnPort == existing.turnPort &&
+                 s.turnUsername == existing.turnUsername &&
+                 s.turnPassword == existing.turnPassword;
+        }
+        return false;
+      });
+      if (isDup) {
+        if (dedupedCount != nullptr) {
+          ++(*dedupedCount);
+        }
+      } else {
+        deduped.push_back(std::move(s));
+      }
+    }
+    return deduped;
   }
 } // namespace native_ice::netlink

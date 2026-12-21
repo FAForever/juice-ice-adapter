@@ -811,11 +811,14 @@ Extracts `ufrag`, `password`, and [`Candidate`](#candidate) entries from [`IceAg
 
 ```cpp
 namespace native_ice::netlink {
-  std::vector<IceServerConfig> ParseIceServersJson(const nlohmann::json& serversArray);
+  std::vector<IceServerConfig> ParseIceServersJson(
+    const nlohmann::json& serversArray,
+    std::size_t* dedupedCount = nullptr
+  );
 }
 ```
 
-Parses STUN/TURN URLs and credentials from a JSON array into [`IceServerConfig`](#iceserverconfig) records. Skips unsupported `turns:`, `stuns:`, and non-UDP `?transport=` URLs (e.g. `transport=tcp`). See [Signalling](learn.md#signalling).
+Parses STUN/TURN URLs and credentials from a JSON array into [`IceServerConfig`](#iceserverconfig) records. Skips unsupported `turns:`, `stuns:`, and non-UDP `?transport=` URLs (e.g. `transport=tcp`). Deduplicates entries preserving first-seen order (STUN by case-insensitive host + port; TURN by case-insensitive host + port + credentials) and optionally reports the number removed via `dedupedCount`. See [Signalling](learn.md#signalling).
 
 
 ## Java ICE Adapter compatibility

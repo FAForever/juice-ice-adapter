@@ -945,6 +945,32 @@ namespace native_ice::bridge
     {
       s.EnqueueOutbound(now, data, size);
     }
+    static void EnqueueEchoReplyForTest(PeerSession& s, std::uint64_t tsMs)
+    {
+      std::lock_guard lock(s.mEventMutex);
+      s.mPendingEchoReply = EncodeEchoPacket(tsMs);
+      s.mHasPendingEchoReply = true;
+    }
+    static bool IsGatheringSoftChecked(const PeerSession& s)
+    {
+      return s.mGatheringSoftChecked;
+    }
+    static bool IsGatheringTimedOut(const PeerSession& s)
+    {
+      return s.mGatheringTimedOut;
+    }
+    static std::chrono::steady_clock::time_point GatheringStartedAt(const PeerSession& s)
+    {
+      return s.mGatheringStartedAt;
+    }
+    static std::chrono::milliseconds GatheringSoftTimeout()
+    {
+      return PeerSession::kGatheringSoftTimeout;
+    }
+    static std::chrono::milliseconds GatheringTimeout()
+    {
+      return PeerSession::kGatheringTimeout;
+    }
   };
 } // namespace native_ice::bridge
 
@@ -1570,5 +1596,204 @@ TEST(PeerSessionTests, UpdateIceServersAndSkipsUnresolvedTurnHost)
   agent.Close();
 
   session.Close();
+  CloseSocket(gameSock);
+}
+
+TEST(PeerSessionTests, EchoReplySkippedWhileDisconnectedAndNoLibjuiceError)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t gamePort = 0;
+  SocketHandle gameSock = BindUdpLoopback("127.0.0.1", gamePort);
+  ASSERT_NE(gameSock, kInvalidSocket);
+
+  std::vector<std::string> iceLogs;
+  SetIceLogCallback([&](const std::string& msg) { iceLogs.push_back(msg); });
+
+  PeerSessionCallbacks cb;
+  PeerSession session(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", gamePort, cb);
+  ASSERT_TRUE(session.Start({}));
+  ASSERT_FALSE(session.IsConnected());
+
+  PeerSessionTestAccess::EnqueueEchoReplyForTest(session, 123456ULL);
+  session.Tick(std::chrono::steady_clock::now());
+
+  SetIceLogCallback(nullptr);
+  session.Close();
+  CloseSocket(gameSock);
+
+  for (const auto& line : iceLogs) {
+    EXPECT_EQ(line.find("Send while ICE is not connected"), std::string::npos) << line;
+  }
+}
+
+TEST(PeerSessionTests, SoftGatheringTimeoutWaitsWithoutAbortAndPreventsBusySpin)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t gamePort = 0;
+  std::uint16_t silentTurnPort = 0;
+  SocketHandle gameSock = BindUdpLoopback("127.0.0.1", gamePort);
+  SocketHandle silentTurnSock = BindUdpLoopback("127.0.0.1", silentTurnPort);
+  ASSERT_NE(gameSock, kInvalidSocket);
+  ASSERT_NE(silentTurnSock, kInvalidSocket);
+
+  std::vector<CandidatesMessage> offers;
+  PeerSessionCallbacks cb;
+  cb.onLocalCandidates = [&](const CandidatesMessage& msg) { offers.push_back(msg); };
+
+  // Silent loopback TURN accepts UDP sends without replying, keeping gathering open deterministically.
+  const IceServerConfig silentTurn{"", 3478, "127.0.0.1", silentTurnPort, "u", "p"};
+  PeerSession session(1, 2, "PlayerB", true, true, "127.0.0.1", "127.0.0.1", gamePort, cb);
+  ASSERT_TRUE(session.Start({silentTurn}));
+
+  const auto start = PeerSessionTestAccess::GatheringStartedAt(session);
+  const auto softAt = start + PeerSessionTestAccess::GatheringSoftTimeout();
+  const auto hardAt = start + PeerSessionTestAccess::GatheringTimeout();
+
+  // NextWakeup initially targets soft timeout.
+  const auto wakeup1 = session.NextWakeup();
+  ASSERT_TRUE(wakeup1.has_value());
+  EXPECT_EQ(*wakeup1, softAt);
+
+  // At soft timeout with no relay candidate: must NOT send offer, must NOT abort into cooldown.
+  session.Tick(softAt);
+  EXPECT_TRUE(offers.empty());
+  EXPECT_TRUE(PeerSessionTestAccess::IsGatheringSoftChecked(session));
+  EXPECT_FALSE(PeerSessionTestAccess::IsGatheringTimedOut(session));
+  EXPECT_FALSE(PeerSessionTestAccess::HasOfferCooldown(session));
+  EXPECT_TRUE(PeerSessionTestAccess::HasAgent(session));
+
+  // NextWakeup must advance to hard timeout (no busy-spin returning past softAt).
+  const auto wakeup2 = session.NextWakeup();
+  ASSERT_TRUE(wakeup2.has_value());
+  EXPECT_EQ(*wakeup2, hardAt);
+
+  // At hard timeout with forceRelay and no relay candidates: aborts cleanly into cooldown.
+  session.Tick(hardAt);
+  EXPECT_TRUE(offers.empty());
+  EXPECT_TRUE(PeerSessionTestAccess::HasOfferCooldown(session));
+
+  session.Close();
+  CloseSocket(silentTurnSock);
+  CloseSocket(gameSock);
+}
+
+TEST(PeerSessionTests, SoftGatheringTimeoutSendsEarlyWithSrflxAndWaitsOnHostOnly)
+{
+  ASSERT_TRUE(SocketsInit());
+
+  std::uint16_t gamePort = 0;
+  std::uint16_t silentTurnPort = 0;
+  SocketHandle gameSock = BindUdpLoopback("127.0.0.1", gamePort);
+  SocketHandle silentTurnSock = BindUdpLoopback("127.0.0.1", silentTurnPort);
+  ASSERT_NE(gameSock, kInvalidSocket);
+  ASSERT_NE(silentTurnSock, kInvalidSocket);
+
+  const IceServerConfig silentTurn{"", 3478, "127.0.0.1", silentTurnPort, "u", "p"};
+
+  // 1) !forceRelay with host-only candidates (no srflx/relay): must wait until hard timeout.
+  {
+    std::vector<CandidatesMessage> offers;
+    std::vector<std::string> logs;
+    PeerSessionCallbacks cb;
+    cb.onLocalCandidates = [&](const CandidatesMessage& msg) { offers.push_back(msg); };
+    cb.onLog = [&](const std::string& line) { logs.push_back(line); };
+
+    PeerSession session(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", gamePort, cb);
+    ASSERT_TRUE(session.Start({silentTurn}));
+
+    const auto start = PeerSessionTestAccess::GatheringStartedAt(session);
+    const auto softAt = start + PeerSessionTestAccess::GatheringSoftTimeout();
+    const auto hardAt = start + PeerSessionTestAccess::GatheringTimeout();
+
+    session.Tick(softAt);
+    EXPECT_TRUE(offers.empty());
+    EXPECT_TRUE(PeerSessionTestAccess::IsGatheringSoftChecked(session));
+    EXPECT_FALSE(PeerSessionTestAccess::IsGatheringTimedOut(session));
+
+    session.Tick(hardAt);
+    ASSERT_EQ(offers.size(), 1u);
+    const bool hasPartialLog = std::any_of(logs.begin(), logs.end(), [](const std::string& l) {
+      return l.find("(partial, slow server timed out)") != std::string::npos;
+    });
+    EXPECT_TRUE(hasPartialLog);
+
+    session.Close();
+  }
+
+  // 2) !forceRelay with fast loopback STUN (srflx) + unreachable TURN: sends early at soft timeout.
+  {
+    std::uint16_t stunPort = 0;
+    SocketHandle stunSock = BindUdpLoopback("127.0.0.1", stunPort);
+    ASSERT_NE(stunSock, kInvalidSocket);
+
+    std::atomic<bool> stopStun{false};
+    std::thread stunThread([&]() {
+      std::uint8_t req[256]{};
+      sockaddr_in from{};
+      socklen_t fromLen = sizeof(from);
+      while (!stopStun.load(std::memory_order_relaxed)) {
+        const int n = recvfrom(stunSock, reinterpret_cast<char*>(req), sizeof(req), 0,
+                               reinterpret_cast<sockaddr*>(&from), &fromLen);
+        if (n >= 20 && req[0] == 0x00 && req[1] == 0x01) {
+          // Minimal RFC 5389 Binding Success Response with XOR-MAPPED-ADDRESS (IPv4).
+          std::uint8_t resp[32]{};
+          resp[0] = 0x01; resp[1] = 0x01; // Binding Success
+          resp[2] = 0x00; resp[3] = 12;   // Message length = 12 bytes
+          std::memcpy(resp + 4, req + 4, 16); // Magic cookie + Transaction ID
+          resp[20] = 0x00; resp[21] = 0x20; // XOR-MAPPED-ADDRESS
+          resp[22] = 0x00; resp[23] = 0x08; // Attr length = 8
+          resp[24] = 0x00; resp[25] = 0x01; // IPv4 family
+          const std::uint16_t xPort = static_cast<std::uint16_t>(ntohs(from.sin_port) ^ 0x2112u);
+          resp[26] = static_cast<std::uint8_t>((xPort >> 8) & 0xFFu);
+          resp[27] = static_cast<std::uint8_t>(xPort & 0xFFu);
+          const auto* ipBytes = reinterpret_cast<const std::uint8_t*>(&from.sin_addr);
+          resp[28] = static_cast<std::uint8_t>(ipBytes[0] ^ 0x21u);
+          resp[29] = static_cast<std::uint8_t>(ipBytes[1] ^ 0x12u);
+          resp[30] = static_cast<std::uint8_t>(ipBytes[2] ^ 0xA4u);
+          resp[31] = static_cast<std::uint8_t>(ipBytes[3] ^ 0x42u);
+          sendto(stunSock, reinterpret_cast<const char*>(resp), sizeof(resp), 0,
+                 reinterpret_cast<const sockaddr*>(&from), fromLen);
+        } else {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+      }
+    });
+
+    std::vector<CandidatesMessage> offers;
+    std::vector<std::string> logs;
+    PeerSessionCallbacks cb;
+    cb.onLocalCandidates = [&](const CandidatesMessage& msg) { offers.push_back(msg); };
+    cb.onLog = [&](const std::string& line) { logs.push_back(line); };
+
+    const IceServerConfig localStun{"127.0.0.1", stunPort, "", 3478, "", ""};
+    PeerSession session(1, 2, "PlayerB", true, false, "127.0.0.1", "127.0.0.1", gamePort, cb);
+    ASSERT_TRUE(session.Start({localStun, silentTurn}));
+
+    // Wait briefly for libjuice to receive the loopback STUN Binding Response.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    const auto start = PeerSessionTestAccess::GatheringStartedAt(session);
+    const auto softAt = start + PeerSessionTestAccess::GatheringSoftTimeout();
+    session.Tick(softAt);
+
+    ASSERT_EQ(offers.size(), 1u);
+    const bool hasSrflx = std::any_of(offers[0].candidates.begin(), offers[0].candidates.end(),
+                                      [](const Candidate& c) { return c.type == "SERVER_REFLEXIVE_CANDIDATE"; });
+    EXPECT_TRUE(hasSrflx);
+    EXPECT_TRUE(PeerSessionTestAccess::IsGatheringTimedOut(session));
+    const bool hasSoftLog = std::any_of(logs.begin(), logs.end(), [](const std::string& l) {
+      return l.find("(soft timeout)") != std::string::npos;
+    });
+    EXPECT_TRUE(hasSoftLog);
+
+    stopStun.store(true, std::memory_order_relaxed);
+    stunThread.join();
+    session.Close();
+    CloseSocket(stunSock);
+  }
+
+  CloseSocket(silentTurnSock);
   CloseSocket(gameSock);
 }

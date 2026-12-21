@@ -160,6 +160,7 @@ namespace native_ice::bridge
       ClearPendingDuplicates();
     }
     mHasLocalOffer = false;
+    mGatheringSoftChecked = false;
     mGatheringTimedOut = false;
     mSawEchoReply.store(false);
     mRttMs.store(-1, std::memory_order_relaxed);
@@ -454,12 +455,6 @@ namespace native_ice::bridge
       }
     }
 
-    if (sendEchoReply) {
-      if (const auto agent = GetAgent()) {
-        agent->Send(echoReply.data(), echoReply.size());
-      }
-    }
-
     for (const auto state : states) {
       mState = state;
       if (mCallbacks.onIceStateChanged) {
@@ -501,6 +496,12 @@ namespace native_ice::bridge
       }
     }
 
+    if (sendEchoReply && mConnected) {
+      if (const auto agent = GetAgent()) {
+        agent->Send(echoReply.data(), echoReply.size());
+      }
+    }
+
     if (mOfferer && mOfferCooldownUntil.has_value()) {
       if (now >= *mOfferCooldownUntil) {
         mOfferCooldownUntil.reset();
@@ -519,28 +520,49 @@ namespace native_ice::bridge
     const auto agentForGather = GetAgent();
     const bool gatheringDeadlineReached =
       !mHasLocalOffer && !mGatheringTimedOut && agentForGather && (now - mGatheringStartedAt >= kGatheringTimeout);
-    if (!mHasLocalOffer && agentForGather && (gatheringDone || gatheringDeadlineReached)) {
-      if (!gatheringDone) {
+    const bool gatheringSoftDue =
+      !mHasLocalOffer && !mGatheringTimedOut && !mGatheringSoftChecked && !gatheringDone && !gatheringDeadlineReached &&
+      agentForGather && (now - mGatheringStartedAt >= kGatheringSoftTimeout);
+    if (!mHasLocalOffer && agentForGather && (gatheringDone || gatheringDeadlineReached || gatheringSoftDue)) {
+      if (gatheringSoftDue) {
+        mGatheringSoftChecked = true;
+      } else if (!gatheringDone) {
         mGatheringTimedOut = true;
       }
       const std::string localSdp = agentForGather->LocalDescription();
       const auto msg = netlink::ParseLocalSdp(mLocalId, mRemoteId, localSdp, mForceRelay);
       if (!msg.has_value()) {
-        Log("Peer " + std::to_string(mRemoteId) + " failed to parse local SDP");
-      } else if (!msg->candidates.empty() || gatheringDone) {
-        mHasLocalOffer = true;
-        mLastOfferSent = now;
-        Log(
-          "Peer " + std::to_string(mRemoteId) + " gathered " +
-          std::to_string(msg->candidates.size()) + " local candidate(s)" +
-          (mForceRelay ? " (forceRelay)" : "") +
-          (gatheringDone ? "" : " (partial, slow server timed out)")
+        if (!gatheringSoftDue) {
+          Log("Peer " + std::to_string(mRemoteId) + " failed to parse local SDP");
+        }
+      } else {
+        const bool hasNonHost = std::any_of(
+          msg->candidates.begin(),
+          msg->candidates.end(),
+          [](const netlink::Candidate& c) {
+            return c.type == "SERVER_REFLEXIVE_CANDIDATE" || c.type == "RELAYED_CANDIDATE";
+          }
         );
-        if (mCallbacks.onLocalCandidates) {
-          mCallbacks.onLocalCandidates(*msg);
+        const bool readyOnSoft = !msg->candidates.empty() && (mForceRelay || hasNonHost);
+        const bool shouldSend = gatheringSoftDue ? readyOnSoft : (!msg->candidates.empty() || gatheringDone);
+        if (shouldSend) {
+          mHasLocalOffer = true;
+          if (gatheringSoftDue) {
+            mGatheringTimedOut = true;
+          }
+          mLastOfferSent = now;
+          Log(
+            "Peer " + std::to_string(mRemoteId) + " gathered " +
+            std::to_string(msg->candidates.size()) + " local candidate(s)" +
+            (mForceRelay ? " (forceRelay)" : "") +
+            (gatheringDone ? "" : (gatheringSoftDue ? " (soft timeout)" : " (partial, slow server timed out)"))
+          );
+          if (mCallbacks.onLocalCandidates) {
+            mCallbacks.onLocalCandidates(*msg);
+          }
         }
       }
-      if (mOfferer && !mHasLocalOffer) {
+      if (mOfferer && !mHasLocalOffer && (gatheringDone || gatheringDeadlineReached)) {
         Log("Peer " + std::to_string(mRemoteId) + " empty/invalid local offer after gathering, retrying in 5s");
         ResetAgentAndPendingState(true);
         mAwaitingRestartAnswer = false;
@@ -644,7 +666,7 @@ namespace native_ice::bridge
       consider(*mOfferCooldownUntil);
     }
     if (!mHasLocalOffer && !mGatheringTimedOut && GetAgent()) {
-      consider(mGatheringStartedAt + kGatheringTimeout);
+      consider(mGatheringStartedAt + (mGatheringSoftChecked ? kGatheringTimeout : kGatheringSoftTimeout));
     }
     if (mOfferer && !mConnected && mHasLocalOffer &&
         (mState == netlink::IceState::New || mState == netlink::IceState::Checking))

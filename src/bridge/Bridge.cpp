@@ -1283,14 +1283,16 @@ namespace native_ice::bridge
           }
         }
       }
-      mIceServers = netlink::ParseIceServersJson(servers);
+      std::size_t dedupedCount = 0;
+      mIceServers = netlink::ParseIceServersJson(servers, &dedupedCount);
       mSnapshotDirty = true;
       for (auto& [id, peer] : mPeers) {
         if (peer) {
           peer->UpdateIceServers(mIceServers);
         }
       }
-      const std::size_t skippedCount = rawUrlCount > mIceServers.size() ? rawUrlCount - mIceServers.size() : 0;
+      const std::size_t accountedCount = mIceServers.size() + dedupedCount;
+      const std::size_t skippedCount = rawUrlCount > accountedCount ? rawUrlCount - accountedCount : 0;
       netlink::PrefetchIceServers(mIceServers);
       std::size_t stunCount = 0;
       std::size_t turnCount = 0;
@@ -1299,17 +1301,24 @@ namespace native_ice::bridge
         if (!s.stunHost.empty()) {
           ++stunCount;
           if (!summary.empty()) summary += ", ";
-          summary += "stun:" + s.stunHost + ":" + std::to_string(s.stunPort);
+          summary += "stun(udp):" + s.stunHost + ":" + std::to_string(s.stunPort);
         }
         if (!s.turnHost.empty()) {
           ++turnCount;
           if (!summary.empty()) summary += ", ";
-          summary += "turn:" + s.turnHost + ":" + std::to_string(s.turnPort);
+          summary += "turn(udp):" + s.turnHost + ":" + std::to_string(s.turnPort);
+          if (s.turnPort == 5349) {
+            mLog.Write(
+              "WARNING: TURN server " + s.turnHost + ":5349 uses standard TURNS/TLS port "
+              "over plain UDP (libjuice supports UDP only) and may time out"
+            );
+          }
         }
       }
       mLog.Write(
         "setIceServers: total=" + std::to_string(mIceServers.size()) +
         " (stun=" + std::to_string(stunCount) + ", turn=" + std::to_string(turnCount) + ")" +
+        (dedupedCount > 0 ? " deduped=" + std::to_string(dedupedCount) : "") +
         (skippedCount > 0 ? " skipped=" + std::to_string(skippedCount) : "") +
         (summary.empty() ? "" : " [" + summary + "]")
       );

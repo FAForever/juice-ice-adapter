@@ -111,7 +111,7 @@ TEST(SignalTests, BuildRemoteSdpForceRelayFiltersNonRelayed)
 TEST(SignalTests, ParsesBracketedIpv6IceServerWithPort)
 {
   const auto j = nlohmann::json::parse(R"([
-    {"urls": ["stun:[::1]:3478", "turn:[2001:db8::1]:3479", "stun:[::1]"]}
+    {"urls": ["stun:[::1]:3478", "turn:[2001:db8::1]:3479", "stun:[::2]"]}
   ])");
   const auto servers = ParseIceServersJson(j);
   ASSERT_EQ(servers.size(), 3u);
@@ -119,8 +119,34 @@ TEST(SignalTests, ParsesBracketedIpv6IceServerWithPort)
   EXPECT_EQ(servers[0].stunPort, 3478);
   EXPECT_EQ(servers[1].turnHost, "2001:db8::1");
   EXPECT_EQ(servers[1].turnPort, 3479);
-  EXPECT_EQ(servers[2].stunHost, "::1");
+  EXPECT_EQ(servers[2].stunHost, "::2");
   EXPECT_EQ(servers[2].stunPort, 3478);
+}
+
+TEST(SignalTests, DeduplicatesIceServersAndReportsCount)
+{
+  const auto j = nlohmann::json::parse(R"([
+    {"urls": [
+      "stun:stun.example.com:3478",
+      "stun:STUN.EXAMPLE.COM",
+      "turn:turn.example.com:3478",
+      "turn:TURN.EXAMPLE.COM:3478?transport=udp",
+      "turns://turn.example.com:5349",
+      "turn:turn.example.com:3478?transport=tcp"
+    ], "username": "u1", "credential": "p1"},
+    {"urls": "turn:turn.example.com:3478", "username": "u2", "credential": "p2"}
+  ])");
+
+  std::size_t deduped = 0;
+  const auto servers = ParseIceServersJson(j, &deduped);
+  ASSERT_EQ(servers.size(), 3u);
+  EXPECT_EQ(deduped, 2u);
+  EXPECT_EQ(servers[0].stunHost, "stun.example.com");
+  EXPECT_EQ(servers[0].stunPort, 3478);
+  EXPECT_EQ(servers[1].turnHost, "turn.example.com");
+  EXPECT_EQ(servers[1].turnUsername, "u1");
+  EXPECT_EQ(servers[2].turnHost, "turn.example.com");
+  EXPECT_EQ(servers[2].turnUsername, "u2");
 }
 
 TEST(SignalTests, RejectsMalformedCandidatesAndSdpInputs)

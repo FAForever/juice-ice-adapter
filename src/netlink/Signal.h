@@ -45,5 +45,8 @@ namespace native_ice::netlink
     bool forceRelay = false
   );
 
-  std::vector<IceServerConfig> ParseIceServersJson(const nlohmann::json& serversArray);
+  std::vector<IceServerConfig> ParseIceServersJson(
+    const nlohmann::json& serversArray,
+    std::size_t* dedupedCount = nullptr
+  );
 } // namespace native_ice::netlink
