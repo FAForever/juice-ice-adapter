@@ -1546,6 +1546,7 @@ TEST(BridgeIntegrationTests, GpgClientExceedingInputBufferLimitIsDisconnected)
     out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFF));
   };
   std::vector<std::uint8_t> payload;
+  payload.reserve(9 * 1024 * 1024);
   appendU32(payload, 4);
   payload.insert(payload.end(), {'T', 'e', 's', 't'});
   appendU32(payload, 3);
@@ -1559,11 +1560,16 @@ TEST(BridgeIntegrationTests, GpgClientExceedingInputBufferLimitIsDisconnected)
   appendU32(payload, 3 * 1024 * 1024);
   payload.resize(payload.size() + 2560 * 1024, 'c');
 
+#ifdef MSG_NOSIGNAL
+  constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+  constexpr int kSendFlags = 0;
+#endif
   std::size_t sent = 0;
   const auto sendDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (sent < payload.size() && std::chrono::steady_clock::now() < sendDeadline) {
     const int chunk = static_cast<int>(std::min<std::size_t>(65536, payload.size() - sent));
-    const int n = send(gpg, reinterpret_cast<const char*>(payload.data() + sent), chunk, 0);
+    const int n = send(gpg, reinterpret_cast<const char*>(payload.data() + sent), chunk, kSendFlags);
     if (n > 0) {
       sent += static_cast<std::size_t>(n);
     } else if (n == 0 || !IsWouldBlockError(LastSocketError())) {
